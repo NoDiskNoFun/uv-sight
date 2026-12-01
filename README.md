@@ -14,7 +14,7 @@
 > | Human role | Requirements and feature decisions, choice and purchase of parts, soldering and assembly, compiling and flashing, testing on the real bow, bug reports |
 > | AI role | Part selection and wiring, all firmware and app code, protocol design, research of datasheets and pinouts, documentation |
 > | Testing by the AI | Syntax and type checks of the firmware against mock libraries, JSON validity checks, and an end-to-end test of the app in Chromium against the firmware running natively with mocked IMU, flash and Bluetooth. The AI never ran the code on real hardware. |
-> | Firmware / protocol / app | Firmware 7.8, protocol 25, app 5.23 |
+> | Firmware / protocol / app | Firmware 7.9, protocol 26, app 5.23 |
 >
 > Several values in this project are estimates or were only checked in the field by the owner (runtimes, thresholds, shot detection). Treat them as starting points, not as guarantees. LiPo batteries can be dangerous if handled wrongly. Build and use this at your own risk.
 
@@ -46,7 +46,7 @@
 - **Cant indicator:** The LED blinks when the bow is canted sideways, faster the more it is tilted, or inverted: faster the closer to level. Aiming up or down does not count. Modes: off, auto (during a session) and on (always).
 - **Shot counter:** Detects every shot through the impact on the riser (IMU tap detection via hardware interrupt). Shots are grouped into ends and training sessions.
 - **Scoring:** Enter the scores of each end (0–10, X, M). Each end is checked against the counted shots. Sessions and their ends are stored on the board's 2 MB flash (room for about 32,000 records).
-- **Battery:** USB-C charging at a fixed 50 mA, charge status, battery percentage and a deep-discharge cutoff for the LED.
+- **Battery:** USB-C charging at a fixed 50 mA, charge status with the time left, a percentage whose 100 % is learned from the battery itself, charge cycles, measured capacity and health, and a deep-discharge cutoff for the LED.
 - **Bluetooth:** Everything can be read and configured over Bluetooth LE (Nordic UART Service), either with a serial terminal app or with the included web app.
 - **Web app (PWA):** Status, training keypad, history with chart, CSV export, backup and import, settings with guided calibration, automatic sync of sessions in both directions. Works offline once installed.
 - **Aiming range (optional):** With the distance set per end, the sight learns which aiming angle belongs to which distance and can warn when the aim does not fit the distance. Several arrow/bow setups can be kept.
@@ -207,6 +207,7 @@ Installing by hand: plug the sight into a computer, send `dfu` from a terminal o
 | `/sightid.bin` | internal | The sight's id after a factory reset (random; without the file the chip's own id is used) | At the factory reset |
 | `/shotmodel.bin` | internal | Shot matching model per setup and its on/off switch (8 setups of older firmware are taken over) | Automatically |
 | `/bathist.bin` | internal | Battery history for the runtime estimate | Automatically |
+| `/batlong.bin` | internal | Full voltage (the 100 % mark), measured capacity with its baseline, charge cycles | Automatically |
 | session log | external 2 MB QSPI flash | Sessions and ends as 64-byte records with CRC, ring buffer | Automatically |
 | `/shots.old` | internal | Backup of the log format of firmware 1.2 to 2.1 after the migration | Once |
 
@@ -304,11 +305,20 @@ A sight can be used by several archers in turn, for example in youth training, a
 | Charge termination | 4.2 V (charger chip) |
 | LED cutoff | `cutoff`, default 3.40 V; released again at cutoff + 0.25 V |
 | Percentage | 0 % = `cutoff`, 100 % = 4.2 V, following a typical LiPo curve |
-| Charge status | `charging`, `full` (USB connected, done), `no USB` |
+| Charge status | `charging`, `full` (USB connected, the charger finished and the battery has settled for 10 minutes), `no USB` |
 
 - While charging the voltage reads higher than at rest, so the percentage is optimistic. After charging a full cell settles to about 4.10–4.15 V.
 - The ADC uses a 40 µs acquisition time because the on-board battery divider has a very high impedance. With the default 3 µs the voltage read about 0.1 V too low.
 - The microcontroller keeps running below the cutoff; the battery's own protection circuit disconnects at roughly 2.5–3.0 V. The cutoff is what protects the cell from the LED.
+
+### Charging, 100 % and battery health
+
+- **The sight stays awake on the charger** (reachable over Bluetooth; light, shot detection and cant indicator rest).
+- **"Full" comes 10 minutes after the charger finished.** The charger (BQ25101) reports the end of the charge on its status pin; the battery's voltage then still sinks for a few minutes. The sight keeps reporting `charging` (with `settling` in the `bat` message) and only after 10 minutes reports `full` and sends the `charge` event the app turns into its notification. If the charger starts again in between, the wait starts anew.
+- **100 % is what this battery settles at.** At the end of those 10 minutes the sight measures the battery voltage and takes it as the 100 % mark (the first time as measured, later gliding; only readings between 4.05 and 4.25 V count). Until the first finished charge 4.20 V is assumed. If the cable is pulled after the charger finished but before the 10 minutes are over, the voltage is taken right then. Only the display changes: the cutoff that protects the battery stays a fixed voltage. A sight left on the cable for days uses a little itself until the charger tops up at about 4.1 V, so it can read a few percent less after unplugging.
+- **While charging** the voltage says nothing about the state of charge, so the sight estimates it from the state at plug-in and the time since (`chgPct`), and the minutes left (`full`, the 10 minutes included). Both are unknown when the sight restarted with the cable already in.
+- **Charge cycles:** every charge adds what it charged, counted in full charges.
+- **Capacity and health:** the charge current is fixed (50 mA, about 1 mA of it feeds the sight). A charge that adds at least 40 % of the curve gives a capacity: current × time on the charger (less 10 minutes for the tapering end) ÷ the share charged. The first three such charges make the baseline; later ones glide in. Health is the capacity now in percent of that baseline (never above 100: a better measurement raises the baseline). The current has a tolerance of about 10 %, so the mAh figure is approximate; the trend is what counts. `bat reset` starts all of this over, as after fitting a new battery.
 
 ### Runtime estimates
 
@@ -358,7 +368,7 @@ Connect with any Nordic UART terminal (for example the Android app "Serial Bluet
 | `log all`, `log since <n>`, `log ends <e> <id>`, `log info`, `log test` | Whole log, records after #n, ends of a session, flash status, flash self-test | – |
 | `log put …`, `log putend …` | Write a session / end from a backup (used by the app); `log put` takes the owner as two trailing tokens | Yes |
 | `log del <e> <id>`, `log clear confirm` | Delete one session / all sessions on the sight | Yes |
-| `bat`, `bat reset` | Runtime estimate and measured current draw; clear the battery history | – / Yes |
+| `bat`, `bat reset` | Runtime estimate, measured current draw, full voltage, charge cycles, capacity and health; clear all of it (after fitting a new battery) | – / Yes |
 | `time <unix> [tz]` | Set the clock (the app does this on every connect) | Until reboot |
 | `awake <s>` | Stay reachable without movement, max 900 s | No |
 | `app on` / `app off` | JSON output for the app / human-readable output | No (off on disconnect) |
@@ -484,7 +494,7 @@ The archive is stored in Chrome's site data. Clearing Chrome's site data deletes
 
 ---
 
-## JSON protocol (version 25)
+## JSON protocol (version 26)
 
 After `app on` the device sends **only JSON, one object per line**, until `app off` or disconnect. Commands stay the same text commands. Every object has a type field `t`. Lines that do not start with `{` (for example the greeting before `app on`) can be ignored.
 
@@ -498,7 +508,7 @@ On `app on` the device sends `hello`, the settings (`cfgStart`, `cfgItem` …, `
 | `trainersStart` / `trainer` / `trainersEnd` | `n`; per trainer `id`, `name`, `pending` | On `group trainers`, after a change |
 | `badgesStart` / `badgeItem` / `badgesEnd` | `n`; per badge `id`, `emoji`, `title`, `metric`, `scope`, `op`, `levels` | On `badge list`, after a change |
 | `status` | `light`, `dark`, `vbat`, `pct`, `chg` (`charging`/`full`/`no USB`), `led` (`on`/`off`/`blinking`/`warning`/`pulsing`), `duty` (0–4095), `bright` (%), `mode`, `lowbat`, `tilt` (degrees or `null`), `session`, `awake`, `rwarn`, `lastShotG`, `lastShotClip`, `end`, `endShots` | On `status`, with `live on` every 2 s, every `report` s |
-| `bat` | `light`, `rest` (hours), `full` (minutes or `null`), `src` (`measured`/`estimate`), `idleMa`, `activeMa`, `ledK`, `cap` | With every status |
+| `bat` | `light`, `rest` (hours), `full` (minutes until "full" is reported, or `null`), `src` (`measured`/`estimate`), `idleMa`, `activeMa`, `ledK`, `cap`; while charging `chgPct` (estimated percent, or `null`) and `settling` (the charger finished, the battery settles); long-term `fullMv` (the 100 % mark, or `null`), `cycles`, `capMah` and `health` (% of the first measurements, `null` until 3 deep charges), `capN` | With every status |
 | `cfgStart` | `n` | Start of the settings list |
 | `cfgItem` | `k`, `v`, `def`, `min`, `max`, `dec`, `zero`, `unit`, `d` | One per setting |
 | `cfgEnd` | – | End of the settings list |
@@ -546,7 +556,7 @@ On `app on` the device sends `hello`, the settings (`cfgStart`, `cfgItem` …, `
 | Carrying the bow counts as a shot | Run `shot cal start` and shoot a session, or raise `shot_g`. Setting the bow down at the end of a session is handled automatically. |
 | Cant indicator never blinks | Check `level`: mode, calibration, and in auto mode a running session. |
 | Cant blinks although the bubble is centred | Repeat the calibration or raise `level_tol`. |
-| Battery percentage too high while charging | Normal, read it some minutes after unplugging. |
+| Battery percentage too high while charging | The voltage on the charger is the charging voltage. The app shows a charging display with the time left instead; in a terminal, read the percentage some minutes after unplugging. |
 | LED stays off, "BATTERY EMPTY" | Deep-discharge protection. Charge the battery. |
 | Settings lost after restart | `save` was missing, or the settings layout changed with a firmware update. |
 | Compile error "does not name a type" | Arduino generates function prototypes before the first function; all types must be defined above it. Keep the order of the sketch. |

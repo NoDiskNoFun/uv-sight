@@ -1,5 +1,5 @@
 // Host test of the shot threshold calibration math. The functions under test are cut out of
-// sketch.ino (between the ">>> shotcal" and "<<< shotcal" markers) by tests/shotcal_test.sh.
+// sketch.ino (between the ">>> shotcal" and "<<< shotcal" markers) by tests/run.sh.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

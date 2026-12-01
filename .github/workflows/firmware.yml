@@ -22,8 +22,8 @@ jobs:
           # the core's post-build step packs a DFU zip with adafruit-nrfutil
           pip3 install --user adafruit-nrfutil && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           arduino-cli core list; arduino-cli lib list
-      - name: Host test of the shot threshold calibration
-        run: sh tests/shotcal_test.sh
+      - name: Host tests of the calibration and battery math
+        run: sh tests/run.sh
       - name: Compile
         # arduino-cli wants the sketch in a folder of the same name
         run: |

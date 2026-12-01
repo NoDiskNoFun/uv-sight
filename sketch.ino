@@ -204,8 +204,8 @@ const uint32_t CAL_COUNTDOWN_MS  = 3000;  // wait time before a calibration meas
 const uint8_t  MAX_SCORES_LINE = 40;
 
 // Firmware / protocol
-const char*    FW_VERSION        = "7.8";
-const uint8_t  PROTO_VERSION     = 25;
+const char*    FW_VERSION        = "7.9";
+const uint8_t  PROTO_VERSION     = 26;
 
 // Bluetooth
 const char*    BLE_NAME          = "Anchored";   // "UV-Sight" before firmware 7.3; the apps find both names
@@ -885,7 +885,7 @@ float    lastShotG         = -1;      // peak of the last counted shot in g (-1 
 bool     lastShotClip      = false;   // the peak hit the +-16 g limit
 
 // ---- Shot threshold calibration ----
-// >>> shotcal: constants of the block compiled on the host by tests/shotcal_test.sh (the functions follow in the IMU section)
+// >>> shotcal: constants of the block compiled on the host by tests/run.sh (the functions follow in the IMU section)
 #define CAL_BINS        64      // strengths in bins of 0.25 g, 0 .. 16 g
 #define CAL_BIN_G       0.25f
 #define CAL_MIN_ARROWS  3       // ends with fewer arrows say too little
@@ -918,7 +918,32 @@ SemaphoreHandle_t wakeSem  = nullptr; // the interrupt ends the idle sleep throu
 String   rxBuf;                       // line buffer of the USB serial console
 
 enum ChargeState { CHG_NO_USB, CHG_CHARGING, CHG_FULL };
-ChargeState lastCharge     = CHG_NO_USB;
+ChargeState lastCharge     = CHG_NO_USB;   // as reported: "full" only once the battery has settled after the charger finished
+ChargeState rawCharge      = CHG_NO_USB;   // what the charger says right now
+bool     chgSaw            = false;        // the charger was seen charging since the cable went in
+uint32_t chgFullMs         = 0;            // the charger finished at (0 = not yet), this time on the cable
+bool     chgLearned        = false;        // the full voltage of this charge was taken
+bool     chgCounted        = false;        // this charge went into the cycle count and the capacity
+float    chgPlugSoc        = -1;           // copies of plugSoc / plugMs, kept until the cable is out
+uint32_t chgPlugMs         = 0;
+const uint32_t CHG_SETTLE_MS  = 10UL * 60UL * 1000UL;   // after the charger finished: wait this long, then measure the full voltage and report "full"
+const float    CHG_MA         = 50.0f;     // charge current (set by the board, see setup)
+const float    CHG_OWN_MA     = 1.0f;      // ... of which the sight itself takes about this much while on the cable
+const float    CHG_CV_LOSS_MIN = 10.0f;    // the tapering end of a charge delivers about this many minutes less than full current would
+
+// Long-term battery values (own file: the history ring only covers about two months)
+struct BatLong {
+  uint32_t magic;
+  uint16_t fullMv;     // battery voltage 10 min after a finished charge: the 100 % mark (0 = not learned yet)
+  uint8_t  fullN;      // charges that went into it
+  uint8_t  capN;       // charges that gave a capacity
+  float    capBase;    // capacity when the battery was first measured, mAh (the 100 % of the health)
+  float    capNow;     // capacity lately, mAh
+  float    cycles;     // charged so far, in full charges
+};
+const uint32_t BATLONG_MAGIC = 0x31474C42;   // "BLG1"
+const char*    BATLONG_FILE  = "/batlong.bin";
+BatLong batLong;
 
 // ============================================================================
 // Settings table access
@@ -1654,7 +1679,7 @@ void factoryReset(String args) {
   }
   factoryArmedMs = 0;
   uvOff();
-  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SHOTCAL_FILE, SETUP_FILE, NAME_FILE };
+  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SHOTCAL_FILE, BATLONG_FILE, SETUP_FILE, NAME_FILE };
   for (const char* f : files) InternalFS.remove(f);
   const bool newId = sightIdRenew();          // a new sight to the app from now on
   say("Erasing everything. The sight restarts as a new sight (id " + deviceIdHex() + "), without name, password and settings.",
@@ -1818,7 +1843,7 @@ bool levelSave() {
 // IMU
 // ============================================================================
 // ---- Shot threshold calibration: the math (the state and its handling follow further down) ----
-// >>> shotcal: second part of the block compiled on the host (tests/shotcal_test.sh joins the parts)
+// >>> shotcal: second part of the block compiled on the host (tests/run.sh joins the parts)
 static uint8_t calBin(float g) {
   if (g < 0) g = 0;
   const int b = (int)(g / CAL_BIN_G);
@@ -2254,15 +2279,59 @@ float rawPercent(float v) {
   return 0;
 }
 
-// Displayed percent: 0 % = cutoff voltage, 100 % = 4.2 V
-float vbatToPercent(float v) {
-  const float lo = rawPercent(cfg.cutoff);
-  if (lo >= 99.0f) return 0;
-  float p = (rawPercent(v) - lo) / (100.0f - lo) * 100.0f;
+// >>> batmath: pure functions, also compiled on the host by tests/batmath_test.cpp
+#define BAT_FULL_MIN_MV   4050    // a full battery settles somewhere in here; anything else is not a full charge
+#define BAT_FULL_MAX_MV   4250
+#define BAT_CAP_MIN_DSOC  40.0f   // a charge has to add at least this much (% of the curve) to give a capacity
+#define BAT_CAP_BASE_N    3       // the first charges make the baseline of the health
+// Displayed percent from the curve's percent: 0 % at the cutoff, 100 % at the learned full voltage
+static float batPctScale(float raw, float rawLo, float rawFull) {
+  if (rawFull - rawLo < 10.0f) return raw >= rawFull ? 100.0f : 0.0f;
+  float p = (raw - rawLo) / (rawFull - rawLo) * 100.0f;
   if (p < 0)   p = 0;
   if (p > 100) p = 100;
   return p;
 }
+// The full voltage with one more finished charge: the first one as measured, then gliding. 0 = reading not plausible, keep the old one.
+static uint16_t batFullLearn(uint16_t cur, uint8_t n, uint16_t mv) {
+  if (mv < BAT_FULL_MIN_MV || mv > BAT_FULL_MAX_MV) return 0;
+  if (!n || !cur) return mv;
+  return (uint16_t)(0.7f * cur + 0.3f * mv + 0.5f);
+}
+// Capacity (mAh over the whole curve) from one charge: current into the battery, minutes on the charger until
+// it finished, minutes the tapering end lost, and how much of the curve the charge added. < 0: not usable.
+static float batCapacity(float netMa, float minutes, float cvLossMin, float dRaw, float nominalMah) {
+  if (dRaw < BAT_CAP_MIN_DSOC || minutes < 20 || minutes > 600 || netMa <= 0) return -1;
+  const float cap = netMa * (minutes - cvLossMin) / 60.0f / (dRaw / 100.0f);
+  if (cap < 0.3f * nominalMah || cap > 3.0f * nominalMah) return -1;      // a measuring error, not a battery
+  return cap;
+}
+// One more capacity: the first charges are averaged into the baseline, later ones glide into "now".
+// A battery that measures better than its baseline raises the baseline (health never above 100 %).
+static void batCapAdd(float* base, float* now, uint8_t* n, float cap) {
+  if (*n < BAT_CAP_BASE_N) {
+    *base = (*base * *n + cap) / (*n + 1);
+    *now  = *base;
+  } else {
+    *now = 0.7f * *now + 0.3f * cap;
+    if (*now > *base) *base = *now;
+  }
+  if (*n < 250) (*n)++;
+}
+// Health in percent of the baseline, -1 while the baseline is still being measured
+static float batHealth(float base, float now, uint8_t n) {
+  if (n < BAT_CAP_BASE_N || base <= 0) return -1;
+  const float h = now / base * 100.0f;
+  return h > 100 ? 100 : h;
+}
+// <<< batmath
+
+// The curve's percent at a full battery: at the learned full voltage, 100 until one was learned
+float rawFullPercent() { return batLong.fullMv ? rawPercent(batLong.fullMv / 1000.0f) : 100.0f; }
+// Displayed percent: 0 % = cutoff voltage, 100 % = the voltage this battery settles at after a full charge
+// (4.2 V until the first finished charge was measured)
+float rawToPercent(float raw) { return batPctScale(raw, rawPercent(cfg.cutoff), rawFullPercent()); }
+float vbatToPercent(float v) { return rawToPercent(rawPercent(v)); }
 
 // ============================================================================
 // Battery history and runtime estimate
@@ -2440,12 +2509,91 @@ float hoursWithLight() {
 }
 float hoursResting() { return cfg.batMah * lastPct / 100.0f / fitIdleMa; }
 
-// Minutes until full while charging, -1 = unknown (e.g. plugged in before a restart)
+// The charger has finished, the battery settles: "full" is reported when this is over
+bool chgSettling() { return rawCharge == CHG_FULL && chgSaw && chgFullMs && (millis() - chgFullMs) < CHG_SETTLE_MS; }
+
+// Minutes until "full" is reported while on the charger, -1 = unknown (e.g. plugged in before a restart).
+// The settling time after the charger finished is part of it.
 float minutesToFull() {
+  if (chgSettling()) { const float left = (CHG_SETTLE_MS - (millis() - chgFullMs)) / 60000.0f; return left < 1 ? 1 : left; }
   if (lastCharge != CHG_CHARGING || plugSoc < 0) return -1;
   const float total = fitChgMinPerPct * (100.0f - plugSoc) + fitChgTailMin;
   const float left  = total - (millis() - plugMs) / 60000.0f;
-  return left < 1 ? 1 : left;
+  return (left < 1 ? 1 : left) + CHG_SETTLE_MS / 60000.0f;
+}
+// Estimated position on the curve (%) while charging: from the state at plug-in and the time since. -1 = unknown.
+float chargeRawNow(float soc0, uint32_t t0) {
+  if (soc0 < 0) return -1;
+  const float total = fitChgMinPerPct * (100.0f - soc0) + fitChgTailMin;
+  float f = total > 1 ? ((millis() - t0) / 60000.0f) / total : 1;
+  if (f > 1) f = 1;
+  return soc0 + f * (rawFullPercent() - soc0);
+}
+// ... as displayed percent (never 100 before the charger is done), -1 = unknown
+float chargePctNow() {
+  if (lastCharge != CHG_CHARGING) return -1;
+  if (chgSettling()) return 99;
+  const float raw = chargeRawNow(plugSoc, plugMs);
+  if (raw < 0) return -1;
+  const float p = rawToPercent(raw);
+  return p > 99 ? 99 : p;
+}
+
+// ---- long-term values: full voltage, capacity, cycles ----
+bool batLongSave() {
+  InternalFS.remove(BATLONG_FILE);
+  File f(InternalFS);
+  if (!f.open(BATLONG_FILE, FILE_O_WRITE)) return false;
+  f.write((const uint8_t*)&batLong, sizeof(batLong));
+  f.close();
+  return true;
+}
+void batLongLoad() {
+  memset(&batLong, 0, sizeof(batLong));
+  File f(InternalFS);
+  if (f.open(BATLONG_FILE, FILE_O_READ)) {
+    BatLong tmp;
+    if (f.read(&tmp, sizeof(tmp)) == (int)sizeof(tmp) && tmp.magic == BATLONG_MAGIC) batLong = tmp;
+    f.close();
+  }
+  batLong.magic = BATLONG_MAGIC;
+}
+// The battery has settled after a finished charge: its voltage is the 100 % mark from now on
+void batLearnFull() {
+  const uint16_t mv = (uint16_t)(readVbat() * 1000);
+  const uint16_t v = batFullLearn(batLong.fullMv, batLong.fullN, mv);
+  if (!v) return;
+  batLong.fullMv = v;
+  if (batLong.fullN < 250) batLong.fullN++;
+  batLongSave();
+}
+// The charger finished: the charge counts towards the cycles and, if it was deep enough, gives a capacity
+void batChargeDone(uint32_t now) {
+  if (chgCounted || chgPlugSoc < 0) return;
+  chgCounted = true;
+  const float d = rawFullPercent() - chgPlugSoc;
+  if (d > 0) batLong.cycles += d / 100.0f;
+  const float cap = batCapacity(CHG_MA - CHG_OWN_MA, (now - chgPlugMs) / 60000.0f, CHG_CV_LOSS_MIN, d, cfg.batMah);
+  if (cap > 0) batCapAdd(&batLong.capBase, &batLong.capNow, &batLong.capN, cap);
+  batLongSave();
+}
+// The cable came out before the charger finished: what was charged still counts towards the cycles
+void batChargePartial() {
+  if (chgCounted || chgPlugSoc < 0) return;
+  chgCounted = true;
+  const float raw = chargeRawNow(chgPlugSoc, chgPlugMs);
+  if (raw > chgPlugSoc) { batLong.cycles += (raw - chgPlugSoc) / 100.0f; batLongSave(); }
+}
+
+// Charging state and long-term values, as fields of the "bat" message
+String batLongJson() {
+  const float cp = chargePctNow();
+  const float h  = batHealth(batLong.capBase, batLong.capNow, batLong.capN);
+  return ",\"chgPct\":" + (cp < 0 ? String("null") : String((int)(cp + 0.5f))) + ",\"settling\":" + jbool(chgSettling()) +
+         ",\"fullMv\":" + (batLong.fullMv ? String(batLong.fullMv) : String("null")) +
+         ",\"cycles\":" + String(batLong.cycles, 1) +
+         ",\"capMah\":" + (batLong.capN ? String(batLong.capNow, 0) : String("null")) +
+         ",\"health\":" + (h < 0 ? String("null") : String((int)(h + 0.5f))) + ",\"capN\":" + String(batLong.capN);
 }
 
 String batJson() {
@@ -2455,7 +2603,7 @@ String batJson() {
          ",\"src\":\"" + (fitMeasured() ? "measured" : "estimate") + "\"" +
          ",\"rows\":" + String(fitRows) + ",\"charges\":" + String(fitCharges) +
          ",\"idleMa\":" + String(fitIdleMa, 3) + ",\"activeMa\":" + String(fitActiveMa, 2) +
-         ",\"ledK\":" + String(fitLedK, 2) + ",\"cap\":" + String(cfg.batMah) + "}";
+         ",\"ledK\":" + String(fitLedK, 2) + ",\"cap\":" + String(cfg.batMah) + batLongJson() + "}";
 }
 
 void printBat() {
@@ -2464,7 +2612,14 @@ void printBat() {
   out("  with light at " + String((int)cfg.brightMax) + " %: about " + String(hoursWithLight(), 1) + " h");
   out("  resting: about " + String(hoursResting() / 24.0f, 0) + " days");
   const float full = minutesToFull();
-  if (full >= 0) out("  full in about " + String((int)(full + 0.5f)) + " min");
+  if (full >= 0) out("  full in about " + String((int)(full + 0.5f)) + " min" + (chgSettling() ? " (charger done, the battery settles)" : ""));
+  {
+    const float h = batHealth(batLong.capBase, batLong.capNow, batLong.capN);
+    out("Battery: " + (batLong.fullMv ? "full at " + String(batLong.fullMv / 1000.0f, 2) + " V" : String("full voltage not learned yet (4.20 V assumed)")) +
+        ", " + String(batLong.cycles, 1) + " charge cycles" +
+        (batLong.capN ? ", capacity about " + String(batLong.capNow, 0) + " mAh" : String(", capacity not measured yet (needs a charge from below 60 %)")) +
+        (h >= 0 ? ", health " + String((int)(h + 0.5f)) + " %" : (batLong.capN ? ", health after " + String((int)BAT_CAP_BASE_N) + " such charges" : String(""))));
+  }
   out("Current draw: resting " + String(fitIdleMa, 3) + " mA, awake " + String(fitActiveMa, 2) +
       " mA, LED factor " + String(fitLedK, 2));
   out(String("I2C erratum 89 workaround: ") + (twimWorkaround ? "on (chip revision needs it)" : "off (chip revision not affected)"));
@@ -2477,7 +2632,10 @@ void bhReset() {
   bh.magic = BH_MAGIC;
   bhSaveFile();
   bhFit();
-  say("Battery history cleared.", "{\"t\":\"ack\",\"cmd\":\"batreset\"}");
+  memset(&batLong, 0, sizeof(batLong));        // a new battery: full voltage, capacity and cycles start over
+  batLong.magic = BATLONG_MAGIC;
+  batLongSave();
+  say("Battery history cleared: runtimes, full voltage, capacity and charge cycles start over.", "{\"t\":\"ack\",\"cmd\":\"batreset\"}");
 }
 
 // ============================================================================
@@ -4004,7 +4162,7 @@ void printHelp() {
   out("badge list|set|del|clear  play-mode badges a trainer stores on the sight (see README)");
   out("awake <s>         stay reachable without movement (max 900 s, 0 = off)");
   out("bat               runtime estimate and measured current draw");
-  out("bat reset         clear the battery history");
+  out("bat reset         clear the battery history, full voltage, capacity and charge cycles (after a new battery)");
   out("dfu               reboot into update mode (USB needed)");
 }
 
@@ -5426,13 +5584,34 @@ void bleUpdate(bool active) {
 // Evaluate light, battery and LED
 // ============================================================================
 void evaluate() {
-  const ChargeState c = readCharge();
+  // What the charger says, and what follows from a change
+  const uint32_t nowMs = millis();
+  const ChargeState raw = readCharge();
+  if (raw != CHG_NO_USB && plugSoc >= 0) { chgPlugSoc = plugSoc; chgPlugMs = plugMs; }   // kept beyond the unplugging
+  if (raw != rawCharge) {
+    if (raw == CHG_CHARGING) {                    // (again) charging: a finished charge is not final yet
+      chgSaw = true; chgFullMs = 0; chgLearned = false;
+    } else if (raw == CHG_FULL) {                 // the charger finished
+      chgFullMs = nowMs ? nowMs : 1;
+      if (rawCharge == CHG_CHARGING) { bhPoint(BP_FULL, 4200, true); batChargeDone(nowMs); }   // anchor of the history; cycles and capacity
+    } else {                                      // the cable came out
+      if (chgSaw && chgFullMs && !chgLearned && (nowMs - chgFullMs) >= 60000UL) batLearnFull();   // finished, but not waited for: measure now
+      else if (chgSaw && !chgFullMs) batChargePartial();
+      chgSaw = false; chgFullMs = 0; chgLearned = false; chgCounted = false; chgPlugSoc = -1;
+    }
+    rawCharge = raw;
+  }
+  // "Full" is only reported once the battery has settled after the charger finished; its voltage then is the 100 % mark
+  ChargeState c = raw;
+  if (raw == CHG_FULL && chgSaw && chgFullMs) {
+    if ((nowMs - chgFullMs) < CHG_SETTLE_MS) c = CHG_CHARGING;
+    else if (!chgLearned) { batLearnFull(); chgLearned = true; }
+  }
   if (c != lastCharge) {
     const String json = "{\"t\":\"event\",\"e\":\"charge\",\"state\":\"" + String(chargeText(c)) + "\"}";
     if (c == CHG_CHARGING)      say("Charging started.", json);
     else if (c == CHG_FULL)     say("Battery full, charging finished.", json);
     else                        say("USB disconnected.", json);
-    if (c == CHG_FULL && lastCharge == CHG_CHARGING) bhPoint(BP_FULL, 4200, true);   // anchor: 100 %
     lastCharge = c;
   }
 
@@ -5547,12 +5726,15 @@ void setup() {
   badgesLoad();
   shotModelLoad();
   shotCalLoad();
+  batLongLoad();
 
   imuOk = imuInit();
   bleInit();
   logInit();
   chargeInit();
   lastCharge = readCharge();
+  rawCharge  = lastCharge;
+  chgSaw     = rawCharge == CHG_CHARGING;      // already full at start: nothing to wait for
   bhLoad();
   bhFit();
   setupsLoad();

@@ -2279,13 +2279,14 @@ float rawPercent(float v) {
   return 0;
 }
 
-// >>> batmath: pure functions, also compiled on the host by tests/batmath_test.cpp
+// >>> batmath: pure functions, also compiled on the host by tests/batmath_test.cpp (not static: the Arduino
+// preprocessor declares everything after the extern "C" interrupt handler with C linkage, which static cannot have)
 #define BAT_FULL_MIN_MV   4050    // a full battery settles somewhere in here; anything else is not a full charge
 #define BAT_FULL_MAX_MV   4250
 #define BAT_CAP_MIN_DSOC  40.0f   // a charge has to add at least this much (% of the curve) to give a capacity
 #define BAT_CAP_BASE_N    3       // the first charges make the baseline of the health
 // Displayed percent from the curve's percent: 0 % at the cutoff, 100 % at the learned full voltage
-static float batPctScale(float raw, float rawLo, float rawFull) {
+float batPctScale(float raw, float rawLo, float rawFull) {
   if (rawFull - rawLo < 10.0f) return raw >= rawFull ? 100.0f : 0.0f;
   float p = (raw - rawLo) / (rawFull - rawLo) * 100.0f;
   if (p < 0)   p = 0;
@@ -2293,14 +2294,14 @@ static float batPctScale(float raw, float rawLo, float rawFull) {
   return p;
 }
 // The full voltage with one more finished charge: the first one as measured, then gliding. 0 = reading not plausible, keep the old one.
-static uint16_t batFullLearn(uint16_t cur, uint8_t n, uint16_t mv) {
+uint16_t batFullLearn(uint16_t cur, uint8_t n, uint16_t mv) {
   if (mv < BAT_FULL_MIN_MV || mv > BAT_FULL_MAX_MV) return 0;
   if (!n || !cur) return mv;
   return (uint16_t)(0.7f * cur + 0.3f * mv + 0.5f);
 }
 // Capacity (mAh over the whole curve) from one charge: current into the battery, minutes on the charger until
 // it finished, minutes the tapering end lost, and how much of the curve the charge added. < 0: not usable.
-static float batCapacity(float netMa, float minutes, float cvLossMin, float dRaw, float nominalMah) {
+float batCapacity(float netMa, float minutes, float cvLossMin, float dRaw, float nominalMah) {
   if (dRaw < BAT_CAP_MIN_DSOC || minutes < 20 || minutes > 600 || netMa <= 0) return -1;
   const float cap = netMa * (minutes - cvLossMin) / 60.0f / (dRaw / 100.0f);
   if (cap < 0.3f * nominalMah || cap > 3.0f * nominalMah) return -1;      // a measuring error, not a battery
@@ -2308,7 +2309,7 @@ static float batCapacity(float netMa, float minutes, float cvLossMin, float dRaw
 }
 // One more capacity: the first charges are averaged into the baseline, later ones glide into "now".
 // A battery that measures better than its baseline raises the baseline (health never above 100 %).
-static void batCapAdd(float* base, float* now, uint8_t* n, float cap) {
+void batCapAdd(float* base, float* now, uint8_t* n, float cap) {
   if (*n < BAT_CAP_BASE_N) {
     *base = (*base * *n + cap) / (*n + 1);
     *now  = *base;
@@ -2319,7 +2320,7 @@ static void batCapAdd(float* base, float* now, uint8_t* n, float cap) {
   if (*n < 250) (*n)++;
 }
 // Health in percent of the baseline, -1 while the baseline is still being measured
-static float batHealth(float base, float now, uint8_t n) {
+float batHealth(float base, float now, uint8_t n) {
   if (n < BAT_CAP_BASE_N || base <= 0) return -1;
   const float h = now / base * 100.0f;
   return h > 100 ? 100 : h;

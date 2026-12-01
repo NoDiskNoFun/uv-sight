@@ -304,10 +304,10 @@ A sight can be used by several archers in turn, for example in youth training, a
 | Charge current | Fixed 50 mA (about 0.6 C for 85 mAh), about 2 h for a full charge |
 | Charge termination | 4.2 V (charger chip) |
 | LED cutoff | `cutoff`, default 3.40 V; released again at cutoff + 0.25 V |
-| Percentage | 0 % = `cutoff`, 100 % = 4.2 V, following a typical LiPo curve |
+| Percentage | 0 % = `cutoff`, 100 % = the voltage the battery settles at after a full charge (4.2 V until the first one was measured), following a typical LiPo curve |
 | Charge status | `charging`, `full` (USB connected, the charger finished and the battery has settled for 10 minutes), `no USB` |
 
-- While charging the voltage reads higher than at rest, so the percentage is optimistic. After charging a full cell settles to about 4.10–4.15 V.
+- While charging the voltage reads higher than at rest, so the percentage says nothing then; the sight estimates the state of charge from the time instead (see *Charging, 100 % and battery health*). After charging a full cell settles to about 4.10–4.18 V; the sight measures that and takes it as 100 %.
 - The ADC uses a 40 µs acquisition time because the on-board battery divider has a very high impedance. With the default 3 µs the voltage read about 0.1 V too low.
 - The microcontroller keeps running below the cutoff; the battery's own protection circuit disconnects at roughly 2.5–3.0 V. The cutoff is what protects the cell from the LED.
 

@@ -24,17 +24,27 @@
 
   Shot counter
   ------------
-  - Shot = impact above the tap threshold (IMU tap detection). The IMU
-    signals a tap on its INT1 line (P0.11), which triggers a hardware
-    interrupt, so no shot is missed between two loop passes. While the bow
-    rests the same line carries the motion wake-up, so the board sleeps
-    until the bow is picked up instead of polling the IMU.
+  - Shot = impact whose total strength reaches the shot threshold ("shot_g",
+    default 5 g). In shot mode the IMU fills its FIFO at 416 Hz (+-16 g) and
+    its tap detection, set to half the threshold on any one axis, signals a
+    possible shot on its INT1 line (P0.11, a hardware interrupt). The sketch
+    then reads the FIFO and takes the peak of the acceleration beyond rest
+    (gravity removed), all three axes together: that strength decides, so it
+    does not matter how the sight sits on the bow. (Up to 7.7 the IMU's
+    per-axis tap threshold decided alone, which missed shots whose impact
+    spread over two axes.) The strength is a comparison value, not an exact
+    physical peak (416 Hz sampling misses the sharpest part).
+    While the bow rests the INT1 line carries the motion wake-up, so the
+    board sleeps until the bow is picked up instead of polling the IMU.
     After a shot there is a lockout ("lockout", default 1.5 s): further
     impacts are ignored (vibration) and the tilt indicator pauses.
-  - Shot strength: in shot mode the IMU fills its FIFO at 416 Hz (+-16 g).
-    After a shot the peak of the total acceleration is read from it and
-    reported in g. It is a comparison value for setting tap_ths, not an
-    exact physical peak (416 Hz sampling misses the sharpest part).
+  - Shot threshold calibration ("shot cal"): over one training session the
+    sight notes every impact from 1 g on. When an end is scored with N
+    arrows, the N strongest impacts of that end were the shots, the rest
+    something else (nocking, setting the bow down). At the end of the
+    session (8 usable ends or more) the threshold is placed between the two
+    groups and saved. It runs by itself in the first session and again on
+    "shot cal start".
   - A training session starts with the first shot or with "shots start".
   - A session ends after "session_end" minutes (default 60) without a
     detected shot, or with "shots stop".
@@ -194,8 +204,8 @@ const uint32_t CAL_COUNTDOWN_MS  = 3000;  // wait time before a calibration meas
 const uint8_t  MAX_SCORES_LINE = 40;
 
 // Firmware / protocol
-const char*    FW_VERSION        = "7.7";
-const uint8_t  PROTO_VERSION     = 24;
+const char*    FW_VERSION        = "7.8";
+const uint8_t  PROTO_VERSION     = 25;
 
 // Bluetooth
 const char*    BLE_NAME          = "Anchored";   // "UV-Sight" before firmware 7.3; the apps find both names
@@ -229,7 +239,7 @@ struct Config {
   uint16_t darkOff;      // LDR value: above = bright again
   uint8_t  darkConfirm;  // consecutive readings needed to switch
   uint8_t  wakeThs;      // motion threshold, 1 LSB = 125 mg (1..63)
-  uint8_t  tapThs;       // shot threshold,   1 LSB = 250 mg (1..62)
+  uint8_t  tapThs;       // legacy (firmware < 7.8): per-axis tap threshold, 1 LSB = 250 mg; only read for migration
   float    targetMa;     // legacy (firmware < 1.8), only read for migration
   float    vf;           // forward voltage of the UV LED
   float    cutoff;       // battery cutoff voltage
@@ -251,6 +261,7 @@ struct Config {
   float    fadeS;         // auto brightness: time to follow a change, s (0 = instant)
   uint16_t batMah;        // battery capacity, for the runtime estimate
   uint8_t  bowType;       // the bow this sight is on: 0 compound, 1 recurve (with sight), 2 barebow, 3 traditional (hunting bow, longbow)
+  float    shotG;         // shot threshold in g: total strength of the impact beyond rest (replaces tapThs from 7.8 on)
                          // (new fields are appended at the end so older stored
                          //  settings stay valid and get the default for them)
 };
@@ -287,7 +298,8 @@ const Config DEFAULTS = {
   8.0f,    // blinkMaxHz
   5.0f,    // fadeS
   85,      // batMah
-  0        // bowType (compound)
+  0,       // bowType (compound)
+  5.0f     // shotG
 };
 
 Config cfg = DEFAULTS;
@@ -322,7 +334,7 @@ const SettingDef SETTINGS[] = {
   {"vf",        S_F,   offsetof(Config, vf),          2.5,  3.6,  2, false, "V",      "LED forward voltage"},
   {"cutoff",    S_F,   offsetof(Config, cutoff),      3.0,  3.7,  2, false, "V",      "battery cutoff"},
   {"level_tol", S_F,   offsetof(Config, levelTol),    0.2,  10,   1, false, "deg",    "tilt tolerance"},
-  {"tap_ths",   S_U8,  offsetof(Config, tapThs),      1,    62,   0, false, "x250mg", "shot threshold (applied in 0.5 g steps)"},
+  {"shot_g",    S_F,   offsetof(Config, shotG),       1,    15,   1, false, "g",      "shot threshold: strength of the impact, all axes together"},
   {"ths",       S_U8,  offsetof(Config, wakeThs),     1,    63,   0, false, "x125mg", "motion threshold"},
   {"lockout",   S_U32, offsetof(Config, lockoutMs),   200,  5000, 0, false, "ms",     "after a shot: no counting, no tilt"},
   {"timeout",   S_U32, offsetof(Config, timeoutS),    10,   3600, 0, false, "s",      "without movement until idle"},
@@ -618,7 +630,12 @@ uint8_t  pendingX          = 0;
 #define G_PER_LSB_16G   0.000488f
 #define DPS_PER_LSB_1000 0.035f
 #define FIFO_KEEP_WORDS 720     // restart the FIFO beyond ~0.3 s of data (6 words per sample with the gyro)
+#define FIFO_FORCE_WORDS 1500   // ... at the latest here, even if the bow is not quiet
 #define FIFO_READ_MAX   2040    // never read more words than this after a shot (FIFO holds 2048)
+#define ONE_G_LSB_16G   2049.0f // 1 g in shot mode (+-16 g)
+#define SHOT_BASE_N      16     // first samples of a FIFO read: the resting value (gravity) if they were quiet
+#define SHOT_QUIET_LSB   512    // "quiet": within 0.25 g
+#define SHOT_SETTLE_MS   40     // after the tap signal: let the impact arrive in the FIFO before reading it
 #define SHOT_WIN_SAMPLES 13     // ~30 ms before the impact: the arrow is still on the string
 #define SHOT_RING        160    // samples kept from the FIFO around a shot
 // TAP_CFG: interrupts on (0x80), HP filter (0x10), latched (0x01), tap XYZ (0x0E)
@@ -866,6 +883,82 @@ uint8_t  sessRowN = 0;                    // this session's ends with a distance
 const char* awakeReason    = "";  // "usb", "app" or "" (for the status)
 float    lastShotG         = -1;      // peak of the last counted shot in g (-1 = none yet)
 bool     lastShotClip      = false;   // the peak hit the +-16 g limit
+
+// ---- Shot threshold calibration ----
+// >>> shotcal: pure functions, also compiled on the host by tests/shotcal_test.cpp
+#define CAL_BINS        64      // strengths in bins of 0.25 g, 0 .. 16 g
+#define CAL_BIN_G       0.25f
+#define CAL_MIN_ARROWS  3       // ends with fewer arrows say too little
+#define CAL_THR_MIN     1.0f
+#define CAL_THR_MAX     15.0f
+static uint8_t calBin(float g) {
+  if (g < 0) g = 0;
+  const int b = (int)(g / CAL_BIN_G);
+  return (uint8_t)(b >= CAL_BINS ? CAL_BINS - 1 : b);
+}
+// Strength below which the fraction p of the entries lies: the lower edge of that bin, or (upper) its upper edge
+static float calPercentile(const uint16_t* h, uint16_t total, float p, bool upper) {
+  if (!total) return 0;
+  const float want = p * total;
+  float seen = 0;
+  for (uint8_t b = 0; b < CAL_BINS; b++) {
+    seen += h[b];
+    if (h[b] && seen >= want) return (b + (upper ? 1 : 0)) * CAL_BIN_G;
+  }
+  return CAL_BINS * CAL_BIN_G;
+}
+// One scored end: the strongest "arrows" impacts were the shots, the rest was something else.
+// Sorts cand (strongest first). False (nothing added) when the end cannot be used.
+static bool calAddEnd(float* cand, uint8_t n, uint8_t arrows, uint16_t* hShot, uint16_t* hNoise) {
+  if (arrows < CAL_MIN_ARROWS || n < arrows) return false;
+  for (uint8_t i = 1; i < n; i++) {
+    const float v = cand[i];
+    int j = (int)i - 1;
+    while (j >= 0 && cand[j] < v) { cand[j + 1] = cand[j]; j--; }
+    cand[j + 1] = v;
+  }
+  for (uint8_t i = 0; i < n; i++) {
+    uint16_t* h = i < arrows ? hShot : hNoise;
+    const uint8_t b = calBin(cand[i]);
+    if (h[b] < 65535) h[b]++;
+  }
+  return true;
+}
+// The threshold from the collected impacts: well below the weak shots (5th percentile), clearly above the
+// strong other impacts (95th percentile). False: the two groups overlap, no threshold.
+static bool calDecide(const uint16_t* hShot, uint16_t nShot, const uint16_t* hNoise, uint16_t nNoise, float* thr, float* shotLo, float* noiseHi) {
+  *shotLo  = calPercentile(hShot, nShot, 0.05f, false);
+  *noiseHi = nNoise ? calPercentile(hNoise, nNoise, 0.95f, true) : 0;
+  *thr = 0;
+  if (!nShot || *noiseHi > *shotLo) return false;
+  float t = 0.7f * *shotLo;
+  if (t < *noiseHi * 1.25f) t = (*noiseHi + *shotLo) / 2;
+  if (t < CAL_THR_MIN) t = CAL_THR_MIN;
+  if (t > CAL_THR_MAX) t = CAL_THR_MAX;
+  *thr = roundf(t * 10) / 10;
+  return true;
+}
+// <<< shotcal
+#define CAL_CAND_MAX    48      // impacts noted per end
+#define CAL_MIN_ENDS    8       // usable ends before a session's end gives the threshold
+enum : uint8_t { CAL_NONE = 0, CAL_RUNNING = 1, CAL_DONE = 2, CAL_FAILED = 3, CAL_OFF = 4 };
+struct ShotCalFile {
+  uint32_t magic;
+  uint8_t  state;         // CAL_*: never run (starts with the next session), running, done, failed (groups overlap), switched off
+  uint8_t  ends;          // usable ends collected
+  uint16_t shots, noise;  // impacts collected: shots, and everything else
+  uint16_t pad;
+  float    thr, shotLo, noiseHi;   // result: the threshold, weak shots from, other impacts up to (g)
+  uint16_t hShot[CAL_BINS], hNoise[CAL_BINS];
+};
+const uint32_t SHOTCAL_MAGIC = 0x314C4353;   // "SCL1"
+const char*    SHOTCAL_FILE  = "/shotcal.bin";
+ShotCalFile shotCal;
+float    calCand[CAL_CAND_MAX];       // strengths of the impacts of the open end (while calibrating)
+uint8_t  calCandN    = 0;
+bool     calCandOver = false;         // more impacts than fit: the end is not used
+uint32_t calCandMs   = 0;             // the last noted impact: when and how strong (its ringing is not noted again)
+float    calCandG    = 0;
 volatile bool     int1Flag = false;   // INT1 went high (tap in shot mode, motion otherwise)
 volatile uint32_t int1Ms   = 0;       // time of the first edge since the last check
 SemaphoreHandle_t wakeSem  = nullptr; // the interrupt ends the idle sleep through this
@@ -1064,6 +1157,8 @@ void cfgLoad() {
         tmp.tiltOffset = tmp.brightMax - maToPercent(tmp.tiltMa);
         if (tmp.tiltOffset < 0) tmp.tiltOffset = 0;
       }
+      // Settings from before firmware 7.8: the per-axis tap threshold becomes the threshold on the total strength
+      if (n <= (int)offsetof(Config, shotG)) tmp.shotG = constrain(tmp.tapThs * 0.25f, 1.0f, 15.0f);
       cfg = tmp;
     }
     f.close();
@@ -1606,7 +1701,7 @@ void factoryReset(String args) {
   }
   factoryArmedMs = 0;
   uvOff();
-  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SETUP_FILE, NAME_FILE };
+  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SHOTCAL_FILE, SETUP_FILE, NAME_FILE };
   for (const char* f : files) InternalFS.remove(f);
   const bool newId = sightIdRenew();          // a new sight to the app from now on
   say("Erasing everything. The sight restarts as a new sight (id " + deviceIdHex() + "), without name, password and settings.",
@@ -1769,13 +1864,17 @@ bool levelSave() {
 // ============================================================================
 // IMU
 // ============================================================================
-// Write the thresholds for the current range. Settings stay in their units:
-// ths in 125 mg, tap_ths in 250 mg. In shot mode (+-16 g) one register step
-// is twice as large, so the values are halved (rounded up).
+// Write the thresholds for the current range. ths stays in its unit of 125 mg; in shot mode
+// (+-16 g) one register step is twice as large, so the value is halved (rounded up).
+// The tap trigger (shot mode only, 1 step = 0.5 g) sits at half the shot threshold on any one axis:
+// an impact of threshold strength always reaches that on its strongest axis (which carries at least
+// 58 % of it), however the sight is turned. The sketch then decides by the total strength from the
+// FIFO. While the threshold is being calibrated the trigger sits at 1 g, to see weaker impacts too.
 void applyImuThresholds() {
   if (!imuOk) return;
   uint8_t wake = imuFast ? (uint8_t)((cfg.wakeThs + 1) / 2) : cfg.wakeThs;
-  uint8_t tap  = (uint8_t)((cfg.tapThs + 1) / 2);   // tap only runs in shot mode
+  uint8_t tap  = (uint8_t)floorf(cfg.shotG);         // shot_g / 2 in steps of 0.5 g
+  if (shotCal.state == CAL_RUNNING && tap > 2) tap = 2;
   if (wake < 1) wake = 1;
   if (tap  < 1) tap  = 1;
   if (tap  > 31) tap = 31;
@@ -1797,14 +1896,20 @@ uint16_t fifoWords() {
 bool gyroWanted() { return shotModel.on && lvl.calibrated; }
 bool fifoHasGyro = false;        // layout the FIFO was started with (follows gyroWanted() in the loop)
 
-// Reads the FIFO after a shot: peak of the total acceleration in g (the impact), and with
-// the gyro on, the bow's rotation in the ~30 ms before the impact (yaw about the vertical,
-// roll about the arrow axis, peak rate). Restarts the FIFO.
-float readShotFifo(bool* clipped, ShotKin* kin) {
+// Reads the FIFO after the tap signal: the strength of the impact in g, i.e. the peak of the
+// acceleration beyond rest, all axes together. Rest (gravity) is the mean of the first samples
+// when they were quiet; otherwise the length of the acceleration minus 1 g serves. peakMs is the
+// time of that peak. With the gyro on, also the bow's rotation in the ~30 ms before the impact
+// (yaw about the vertical, roll about the arrow axis, peak rate).
+// The FIFO is not restarted: what arrives during the read (an impact right after a clicker, say)
+// stays for the next read.
+float readShotFifo(bool* clipped, ShotKin* kin, uint32_t* peakMs) {
   *clipped = false;
   kin->ok = false; kin->yaw = kin->roll = kin->rate = 0;
   uint8_t st[4] = {0, 0, 0, 0};
   if (imu.readRegisterRegion(st, REG_FIFO_STAT1, 4) != IMU_SUCCESS) return -1;
+  const uint32_t tRead = millis();                          // the newest word counted here is from now
+  *peakMs = tRead;
   uint16_t n   = st[0] | ((st[1] & 0x0F) << 8);
   const bool withG = fifoHasGyro;
   const uint8_t per = withG ? 6 : 3;                        // words per sample: Gx Gy Gz Ax Ay Az, or Ax Ay Az
@@ -1812,10 +1917,20 @@ float readShotFifo(bool* clipped, ShotKin* kin) {
   if (n > FIFO_READ_MAX) n = FIFO_READ_MAX;
 
   static int16_t ring[SHOT_RING][6];                        // the last samples, oldest first after unrolling
+  static int16_t first[SHOT_BASE_N][3];                     // the first samples, until rest is known
+  float base[3] = {0, 0, 0};
+  bool  baseOk = false;
   int16_t cur[6] = {0, 0, 0, 0, 0, 0};
   uint8_t have = 0;
   uint16_t count = 0;                                       // complete samples seen
   float peak2 = 0; int32_t peakAt = -1;
+  // strength^2 of one sample (raw units) beyond rest
+  auto beyond = [&](const int16_t* a) -> float {
+    if (baseOk) { const float x = a[0] - base[0], y = a[1] - base[1], z = a[2] - base[2]; return x * x + y * y + z * z; }
+    const float x = a[0], y = a[1], z = a[2];
+    const float m = sqrtf(x * x + y * y + z * z) - ONE_G_LSB_16G;
+    return m * m;
+  };
   for (uint16_t i = 0; i < n; i++) {
     uint8_t b[2];
     if (imu.readRegisterRegion(b, REG_FIFO_DATA, 2) != IMU_SUCCESS) break;
@@ -1826,15 +1941,29 @@ float readShotFifo(bool* clipped, ShotKin* kin) {
     have |= (1 << slot);
     if (slot == 5 && (have & 0x38) == 0x38 && (!withG || (have & 0x07) == 0x07)) {
       memcpy(ring[count % SHOT_RING], cur, sizeof(cur));
-      const float x = cur[3], y = cur[4], z = cur[5];
-      const float m2 = x * x + y * y + z * z;
-      if (m2 > peak2) { peak2 = m2; peakAt = count; }
+      if (count < SHOT_BASE_N) {
+        first[count][0] = cur[3]; first[count][1] = cur[4]; first[count][2] = cur[5];
+        if (count == SHOT_BASE_N - 1) {
+          // rest = their mean, if none of them is off it by more than a quarter g
+          for (uint8_t k = 0; k < SHOT_BASE_N; k++) for (uint8_t c = 0; c < 3; c++) base[c] += first[k][c];
+          for (uint8_t c = 0; c < 3; c++) base[c] /= SHOT_BASE_N;
+          baseOk = true;
+          for (uint8_t k = 0; k < SHOT_BASE_N && baseOk; k++) for (uint8_t c = 0; c < 3; c++) if (fabsf(first[k][c] - base[c]) > SHOT_QUIET_LSB) baseOk = false;
+          for (uint8_t k = 0; k < SHOT_BASE_N; k++) { const float m2 = beyond(first[k]); if (m2 > peak2) { peak2 = m2; peakAt = k; } }
+        }
+      } else {
+        const float m2 = beyond(cur + 3);
+        if (m2 > peak2) { peak2 = m2; peakAt = count; }
+      }
       count++;
       have = 0;
     }
     pat = (pat + 1) % per;
   }
-  fifoRestart();
+  if (count < SHOT_BASE_N) {                                // too few samples for a resting value
+    for (uint16_t k = 0; k < count; k++) { const float m2 = beyond(first[k]); if (m2 > peak2) { peak2 = m2; peakAt = k; } }
+  }
+  if (peakAt >= 0) *peakMs = tRead - (uint32_t)(((uint32_t)(count - 1 - peakAt) * 1000UL) / 416UL);
 
   // Rotation in the window just before the impact, projected on the bow's axes
   if (withG && peakAt > SHOT_WIN_SAMPLES && count >= (uint16_t)peakAt + 1 && (count < SHOT_RING || (int32_t)count - peakAt <= SHOT_RING - SHOT_WIN_SAMPLES - 1)) {
@@ -1856,6 +1985,19 @@ float readShotFifo(bool* clipped, ShotKin* kin) {
     }
   }
   return sqrtf(peak2) * G_PER_LSB_16G;
+}
+
+// Is the bow quiet right now (three readings within 0.35 g of rest)? The FIFO is only restarted
+// then: an impact in progress, whose tap signal is still to come, must not be thrown away.
+bool imuQuiet() {
+  for (uint8_t k = 0; k < 3; k++) {
+    uint8_t b[6];
+    if (imu.readRegisterRegion(b, 0x28, 6) != IMU_SUCCESS) return true;
+    const float x = (int16_t)(b[0] | (b[1] << 8)), y = (int16_t)(b[2] | (b[3] << 8)), z = (int16_t)(b[4] | (b[5] << 8));
+    if (fabsf(sqrtf(x * x + y * y + z * z) - ONE_G_LSB_16G) > 0.35f * ONE_G_LSB_16G) return false;
+    if (k < 2) delay(3);
+  }
+  return true;
 }
 
 bool imuInit() {
@@ -2839,6 +2981,8 @@ void startSession(uint32_t now) {
   scoreSum = 0;
   mismatchAccepted = false;
   pendingScore = false;
+  calCandN = 0; calCandOver = false;
+  if (shotCal.state == CAL_NONE) shotCalStart(false);   // once by itself, in the first session
 }
 
 // True if an impact at this time would be counted (outside the lockout)
@@ -2850,6 +2994,17 @@ bool shotAllowed(uint32_t now) {
 String shotGText() {
   if (lastShotG < 0) return "";
   return lastShotClip ? String(">= 16 g") : String(lastShotG, 1) + " g";
+}
+
+// An impact the IMU signalled, with its strength: a shot if it reaches the threshold. While the
+// threshold is being calibrated every impact of the open end is noted, counted or not.
+void shotImpact(uint32_t at, float g, bool clipped, const ShotKin& kin) {
+  if (clipped || g >= cfg.shotG) registerShot(at, g, clipped, kin);   // may start the session
+  if (shotCal.state != CAL_RUNNING || !sessionActive) return;
+  // the ringing of a stronger impact shortly before is the same event
+  if (calCandN && (int32_t)(at - calCandMs) < (int32_t)cfg.lockoutMs && g <= calCandG) return;
+  if (calCandN < CAL_CAND_MAX) calCand[calCandN++] = g; else calCandOver = true;
+  calCandMs = at; calCandG = g;
 }
 
 void registerShot(uint32_t now, float g, bool clipped, const ShotKin& kin) {
@@ -3326,6 +3481,7 @@ String endAngleJson(float ang, float sd, uint8_t angN) {
 // Close an end with scores. keepShots: counted shots that stay in the open end
 // (split: the scores were for the first n shots only)
 void closeEndValid(const uint8_t* vals, uint8_t n, uint8_t xn, uint8_t keepShots) {
+  shotCalEnd(n, keepShots == 0);          // with shots kept for the next end the impacts cannot be told apart
   uint16_t sum = 0;
   for (uint8_t k = 0; k < n; k++) sum += vals[k] > 10 ? 10 : vals[k];   // 11 = X counts 10
   scoreSum   += sum;
@@ -3348,6 +3504,7 @@ void closeEndValid(const uint8_t* vals, uint8_t n, uint8_t xn, uint8_t keepShots
 
 // Close an end as invalid: all arrows 0 points, not in the overall average
 void closeEndInvalid(uint16_t arrows, const String& reason) {
+  shotCalEnd(0, false);
   endCount++;
   invalidEnds++;
   invalidArrows += arrows;
@@ -3406,6 +3563,7 @@ void finishSession(bool manual) {
   }
 
   sessionActive = false;
+  shotCalFinish();   // a running threshold calibration is evaluated with the session
   tiltReset();   // tilt indicator ends with the session
   // The distance belongs to the session: outside one (aiming angle "on", setting up
   // a sight) no old value may be used, it has to be set anew with "dist"
@@ -3828,6 +3986,7 @@ void printHelp() {
   out("setup [use|new|name|del] arrow/bow setups (each learns its own speed)");
   out("name [text|-]      name this sight (shown in the app, added to the BLE name); - removes it");
   out("shot list|trace|model|reset|on|off  shots of the open end with predictions, aim trace of one shot, model state, reset, switch");
+  out("shot cal [start|cancel]  shot threshold from one session's impacts: state, start anew, switch off");
   out("level signal on|off  blink when canted (measuring continues)");
   out("log del <e> <id>  delete one session on the sight");
   out("log clear         delete all sessions on the sight (asks first)");
@@ -4502,8 +4661,102 @@ void shotTeach(String args) {
 }
 
 // shot list [dist] | shot teach ... | shot model | shot reset [id] | shot on | shot off
+// ---- Shot threshold calibration: state, collecting, result ----
+bool shotCalSave() {
+  InternalFS.remove(SHOTCAL_FILE);
+  File f(InternalFS);
+  if (!f.open(SHOTCAL_FILE, FILE_O_WRITE)) return false;
+  f.write((const uint8_t*)&shotCal, sizeof(shotCal));
+  f.close();
+  return true;
+}
+void shotCalLoad() {
+  memset(&shotCal, 0, sizeof(shotCal));
+  File f(InternalFS);
+  if (f.open(SHOTCAL_FILE, FILE_O_READ)) {
+    ShotCalFile tmp;
+    const int n = f.read(&tmp, sizeof(tmp));
+    if (n == (int)sizeof(tmp) && tmp.magic == SHOTCAL_MAGIC && tmp.state <= CAL_OFF) shotCal = tmp;
+    f.close();
+  }
+  shotCal.magic = SHOTCAL_MAGIC;
+}
+const char* shotCalStateText() {
+  switch (shotCal.state) { case CAL_RUNNING: return "running"; case CAL_DONE: return "done"; case CAL_FAILED: return "failed"; case CAL_OFF: return "off"; default: return "none"; }
+}
+String shotCalJson() {
+  const bool res = shotCal.state == CAL_DONE || shotCal.state == CAL_FAILED;
+  return "{\"t\":\"shotcal\",\"state\":\"" + String(shotCalStateText()) + "\",\"ends\":" + String(shotCal.ends) + ",\"need\":" + String(CAL_MIN_ENDS) +
+         ",\"shots\":" + String(shotCal.shots) + ",\"noise\":" + String(shotCal.noise) +
+         ",\"thr\":" + (shotCal.state == CAL_DONE ? String(shotCal.thr, 1) : String("null")) +
+         ",\"shotLo\":" + (res ? String(shotCal.shotLo, 2) : String("null")) + ",\"noiseHi\":" + (res ? String(shotCal.noiseHi, 2) : String("null")) +
+         ",\"cur\":" + String(cfg.shotG, 1) + "}";
+}
+String shotCalLine() {
+  switch (shotCal.state) {
+    case CAL_RUNNING: return "Shot threshold calibration is running: " + String(shotCal.ends) + " usable ends so far (" + String(shotCal.shots) + " shots, " + String(shotCal.noise) +
+                             " other impacts). It is evaluated when the session ends, from " + String(CAL_MIN_ENDS) + " ends on. Counting uses " + String(cfg.shotG, 1) + " g meanwhile.";
+    case CAL_DONE:    return "Shot threshold calibrated: " + String(shotCal.thr, 1) + " g (weak shots from " + String(shotCal.shotLo, 2) + " g, other impacts up to " + String(shotCal.noiseHi, 2) + " g).";
+    case CAL_FAILED:  return "Shot threshold not calibrated: shots (from " + String(shotCal.shotLo, 2) + " g) and other impacts (up to " + String(shotCal.noiseHi, 2) +
+                             " g) overlap. The threshold stays at " + String(cfg.shotG, 1) + " g.";
+    case CAL_OFF:     return "Shot threshold calibration is switched off ('shot cal start' runs it). Threshold " + String(cfg.shotG, 1) + " g.";
+    default:          return "Shot threshold not calibrated yet: it runs by itself during the next session. Threshold " + String(cfg.shotG, 1) + " g.";
+  }
+}
+// Start anew: everything collected is dropped. byHand: the archer asked for it (the state is reported).
+void shotCalStart(bool byHand) {
+  memset(&shotCal, 0, sizeof(shotCal));
+  shotCal.magic = SHOTCAL_MAGIC;
+  shotCal.state = CAL_RUNNING;
+  calCandN = 0; calCandOver = false;
+  const bool ok = shotCalSave();
+  applyImuThresholds();                  // the trigger goes down to 1 g
+  if (byHand) { if (ok) say(shotCalLine(), shotCalJson()); else err("ERROR while saving!"); }
+  else emit(shotCalJson());
+}
+// An end was closed: with "arrows" scored arrows, the strongest impacts of the end were the shots.
+void shotCalEnd(uint8_t arrows, bool usable) {
+  if (shotCal.state == CAL_RUNNING && usable && !calCandOver && calAddEnd(calCand, calCandN, arrows, shotCal.hShot, shotCal.hNoise)) {
+    if (shotCal.ends < 250) shotCal.ends++;
+    shotCal.shots += arrows;
+    shotCal.noise += calCandN - arrows;
+    shotCalSave();
+    emit(shotCalJson());
+  }
+  calCandN = 0; calCandOver = false;
+}
+// The session ended: with enough ends the threshold is worked out and saved; with fewer the
+// calibration goes on in the next session.
+void shotCalFinish() {
+  calCandN = 0; calCandOver = false;
+  if (shotCal.state != CAL_RUNNING || shotCal.ends < CAL_MIN_ENDS) return;
+  float thr = 0, lo = 0, hi = 0;
+  const bool ok = calDecide(shotCal.hShot, shotCal.shots, shotCal.hNoise, shotCal.noise, &thr, &lo, &hi);
+  shotCal.shotLo = lo; shotCal.noiseHi = hi; shotCal.thr = ok ? thr : 0;
+  shotCal.state = ok ? CAL_DONE : CAL_FAILED;
+  if (ok) { cfg.shotG = thr; cfgSave(); }
+  shotCalSave();
+  applyImuThresholds();                  // trigger back to half the threshold
+  say(shotCalLine(), shotCalJson());
+}
+void handleShotCal(String a) {
+  a.trim();
+  if (a == "") { say(shotCalLine(), shotCalJson()); return; }
+  if (a == "start") { shotCalStart(true); return; }
+  if (a == "cancel" || a == "off") {
+    shotCal.state = CAL_OFF;
+    calCandN = 0; calCandOver = false;
+    if (!shotCalSave()) { err("ERROR while saving!"); return; }
+    applyImuThresholds();
+    say(shotCalLine(), shotCalJson());
+    return;
+  }
+  err("Possible: shot cal, shot cal start, shot cal cancel");
+}
+
 void handleShot(String args) {
   args.trim();
+  if (args.startsWith("cal")) { handleShotCal(args.substring(3)); return; }
   if (args.startsWith("list")) {
     const int d = args.substring(4).toInt();
     const uint8_t dist = d > 0 && d <= 150 ? (uint8_t)d : endDistM;
@@ -4549,7 +4802,7 @@ void handleShot(String args) {
     if (!shotModelSave()) { err("ERROR while saving!"); return; }
     // the loop re-applies the FIFO layout when gyroWanted() changed
     say(String("Shot matching ") + (shotModel.on ? "on." : "off."), shotModelJson());
-  } else err("Possible: shot list [m], shot trace [last] <i>, shot teach <end> <i>:<dx>:<dy> ..., shot model, shot reset [id], shot on|off");
+  } else err("Possible: shot list [m], shot trace [last] <i>, shot teach <end> <i>:<dx>:<dy> ..., shot model, shot reset [id], shot on|off, shot cal [start|cancel]");
 }
 
 String idHex(const uint8_t* id) { char b[17]; for (uint8_t i = 0; i < 8; i++) snprintf(b + 2 * i, 3, "%02X", id[i]); return String(b); }
@@ -4595,6 +4848,7 @@ void appOn() {
   sendLine(logInfoJson());
   sendLine(rangeJson());
   sendLine(shotModelJson());
+  sendLine(shotCalJson());
   printSetups();
   rangeEvWarn = false; rangeEvOk = false; rangeEvDir = 0;   // next change is reported again
   rangeEventIfChanged();
@@ -4709,7 +4963,7 @@ bool linkAllows(uint8_t h, const String& l) {
     if (p >= 0 && p != h) {
       const bool ok = l == "status" || l == "?" || l == "get" || l == "config" || l == "help" || l == "h" || l == "shots" || l == "shots stop" ||
                       l == "level" || l == "bat" || l == "range" || l == "setup" || l == "angle" || l == "name" || l.startsWith("name ") ||
-                      l.startsWith("shot list") || l == "shot model" || l == "log" || l == "log all" || l == "log info" || l.startsWith("log since ") ||
+                      l.startsWith("shot list") || l == "shot model" || l == "shot cal" || l == "log" || l == "log all" || l == "log info" || l.startsWith("log since ") ||
                       l.startsWith("log ends ") || l.startsWith("log put ") || l.startsWith("log putend ") || l.startsWith("log del ") ||
                       l.startsWith("time ") || l.startsWith("awake ") || l == "app on" || l.startsWith("app on ") || l == "app off" || l == "live on" || l == "live off";
       if (!ok) { if (appMode) sendLine("{\"t\":\"err\",\"code\":\"busy\",\"text\":\"Another archer is connected: this link only reads while they shoot.\"}"); else err("Another archer is connected."); return false; }
@@ -4745,7 +4999,7 @@ void handleAuth(String pw) {
   say(ok ? "Password accepted, role " + String(roleText(r)) : String("Wrong password."),
       "{\"t\":\"auth\",\"ok\":" + jbool(ok) + ",\"role\":\"" + roleText(r) + "\",\"pending\":" + jbool(L.pending) + "}");
   if (ok && wasLocked && L.app && L.used) {   // the greeting's second half, held back while locked
-    sendCfg(); sendLine(statusJson()); sendLine(sessionJson()); sendLine(levelJson()); sendLine(logInfoJson()); sendLine(rangeJson()); sendLine(shotModelJson()); printSetups();
+    sendCfg(); sendLine(statusJson()); sendLine(sessionJson()); sendLine(levelJson()); sendLine(logInfoJson()); sendLine(rangeJson()); sendLine(shotModelJson()); sendLine(shotCalJson()); printSetups();
   }
 }
 // group | group set <password> | group set - | group trainers | group request | group approve <id> | group remove <id> | group clear (USB only)
@@ -5288,6 +5542,7 @@ void setup() {
   groupLoad();
   badgesLoad();
   shotModelLoad();
+  shotCalLoad();
 
   imuOk = imuInit();
   bleInit();
@@ -5323,30 +5578,36 @@ void loop() {
   // Only movement keeps the board active (a connection does not)
   if (imuMotionSinceLastCheck()) lastMotionMs = now;
 
-  // Shot: the INT1 edge gives the exact time; the latched TAP_SRC confirms it
-  // (in shot mode INT1 only carries the tap) and re-arms the line
-  bool     shot   = false;
-  uint32_t shotAt = now;
-  bool     edge   = false;
+  // Possible shot: the IMU's tap signal (INT1 edge; the latched TAP_SRC confirms it and re-arms
+  // the line; in shot mode INT1 only carries the tap). Whether it was a shot is decided by the
+  // strength read from the FIFO.
+  bool     tap   = false;
+  uint32_t tapAt = now;
+  bool     edge  = false;
   if (int1Flag) {
     noInterrupts();
-    shotAt   = int1Ms;
+    tapAt    = int1Ms;
     int1Flag = false;
     interrupts();
     edge = true;
   }
-  if (imuTapSinceLastCheck()) shot = true;
-  if (!edge) shotAt = now;                   // tap found by polling only
-  if (imuFast && !shot && fifoHasGyro != gyroWanted()) { imuFast = false; imuSetFast(true); }   // calibration or "shot on|off" changed the layout
-  if (shot) {
+  if (imuTapSinceLastCheck()) tap = true;
+  if (!edge) tapAt = now;                    // tap found by polling only
+  if (imuFast && !tap && fifoHasGyro != gyroWanted()) { imuFast = false; imuSetFast(true); }   // calibration or "shot on|off" changed the layout
+  if (tap) {
     lastMotionMs = now;
-    if (shotAllowed(shotAt)) {
-      bool clip = false; ShotKin kin;
-      const float g = readShotFifo(&clip, &kin);   // strength and bow rotation from the FIFO
-      registerShot(shotAt, g, clip, kin);
+    if (shotAllowed(tapAt)) {                 // not the vibration of the shot before
+      const int32_t since = (int32_t)(millis() - tapAt);
+      if (since >= 0 && since < (int32_t)SHOT_SETTLE_MS) delay(SHOT_SETTLE_MS - since);   // the impact is still arriving
+      bool clip = false; ShotKin kin; uint32_t peakMs = tapAt;
+      const float g = readShotFifo(&clip, &kin, &peakMs);   // strength, its time and the bow's rotation
+      if (g < 0) registerShot(tapAt, g, clip, kin);          // FIFO not readable: count it as before, strength unknown
+      else       shotImpact(peakMs, g, clip, kin);
     }
-  } else if (imuFast && fifoWords() > FIFO_KEEP_WORDS) {
-    fifoRestart();                            // keep only the recent data
+  } else if (imuFast) {
+    // keep only the recent data, but never while an impact may be arriving
+    const uint16_t words = fifoWords();
+    if (words > FIFO_FORCE_WORDS || (words > FIFO_KEEP_WORDS && imuQuiet())) fifoRestart();
   }
 
   const bool active = (now - lastMotionMs) < cfg.timeoutS * 1000UL;

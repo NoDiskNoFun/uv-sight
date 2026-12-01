@@ -14,7 +14,7 @@
 > | Human role | Requirements and feature decisions, choice and purchase of parts, soldering and assembly, compiling and flashing, testing on the real bow, bug reports |
 > | AI role | Part selection and wiring, all firmware and app code, protocol design, research of datasheets and pinouts, documentation |
 > | Testing by the AI | Syntax and type checks of the firmware against mock libraries, JSON validity checks, and an end-to-end test of the app in Chromium against the firmware running natively with mocked IMU, flash and Bluetooth. The AI never ran the code on real hardware. |
-> | Firmware / protocol / app | Firmware 7.7, protocol 24, app 5.23 |
+> | Firmware / protocol / app | Firmware 7.8, protocol 25, app 5.23 |
 >
 > Several values in this project are estimates or were only checked in the field by the owner (runtimes, thresholds, shot detection). Treat them as starting points, not as guarantees. LiPo batteries can be dangerous if handled wrongly. Build and use this at your own risk.
 
@@ -265,7 +265,8 @@ Each step waits 3 s, then measures for about 0.6 s. If the two positions differ 
 
 - Turn the counter on with `shots on` (saved immediately).
 - **Session start:** automatically with the first detected shot, or manually with `shots start`.
-- **Shot detection:** The IMU reports impacts above `tap_ths` via interrupt. After a shot further impacts are ignored for `lockout`. Setting the bow down at the end often counts as a shot; this is handled below.
+- **Shot detection:** A shot is an impact whose strength reaches `shot_g` (default 5 g). The IMU's tap detection, set to half that on any one axis, signals a possible shot via interrupt; the sketch then reads the IMU's FIFO (416 Hz) and takes the peak of the acceleration beyond rest (gravity removed), all three axes together. That strength decides, so it does not matter how the sight sits on the bow: in front, at the side, straight or at an angle. (Up to firmware 7.7 the IMU's per-axis threshold `tap_ths` decided alone, and a sight mounted so that the impact spread over two axes missed shots.) After a shot further impacts are ignored for `lockout`. Setting the bow down at the end often counts as a shot; this is handled below.
+- **Shot threshold calibration:** The sight finds `shot_g` itself over one training session. While it runs, every impact from 1 g on is noted. When an end is scored with N arrows, the N strongest impacts of that end were the shots and the rest something else (nocking, the clicker, setting the bow down). When the session ends, with at least 8 usable ends (3 arrows or more, scored normally, misses entered as M), the threshold is placed between the two groups: 70 % of the weak shots (5th percentile), but clearly above the strong other impacts (95th percentile, else the middle between the two), and saved. If the groups overlap, nothing changes and the sight says so. With fewer than 8 ends the calibration goes on in the next session. It runs by itself in the first session (counting uses the current threshold meanwhile) and again on `shot cal start`; `shot cal` shows the state, `shot cal cancel` switches it off.
 - **Ends:** Each `score` line closes an end and is compared with the shots counted since the last entry.
   - Match: the end is saved.
   - Mismatch: the device asks `save anyway? (yes/no/split)`. `yes` saves your values and your arrow count wins over the sensor count. `split` (offered when fewer values than shots were entered) saves the values as one end and keeps the remaining shots for the next end. `no` discards the input and the end stays open. Any command that changes the session or a setting also discards the input; commands that only read (`status`, `log …`, `level`, …) and the sync commands of the app leave the question open.
@@ -367,6 +368,7 @@ Connect with any Nordic UART terminal (for example the Android app "Serial Bluet
 | `group`, `group set <password>` / `-`, `group trainers`, `group request`, `group approve <id>`, `group remove <id>`, `group clear` (USB only) | Shared sight: password and trainers, see above | Yes |
 | `name [text]`, `name -` | Name this sight (max. 16 characters); it appears in the app and behind "Anchored" in the Bluetooth name. `-` removes the name. The app also receives the sight's id (the chip's own, a new random one after a factory reset), so two sights are told apart even without a name | Yes |
 | `shot list [m]` | Shots of the open end, one line each (`shotsStart`, `shotItem`…, `shotsEnd`): time, aiming angle, hold spread and duration, sinking before release, cant, bow rotation at release and the model's predicted position. The same lines follow every closed end | – |
+| `shot cal` / `shot cal start` / `shot cal cancel` | Shot threshold calibration: state (`shotcal`: `state` none/running/done/failed/off, `ends`, `need`, `shots`, `noise`, `thr`, `shotLo`, `noiseHi`, `cur`), start anew, switch off | Yes |
 | `shot trace [last] <i>` | Aim trace of one shot: angle and cant over the 1.9 s before the release, sent as `trace` lines of 8 samples each (`k` = index of the first, `n` = total) | – |
 | `shot teach <end> <i>:<dx>:<dy> …` | Confirmed arrow positions (mm from the group's mean) for shots of the last closed end: the model learns from them | Yes |
 | `shot model`, `shot reset [id]`, `shot on`/`shot off` | Shot matching model of the active setup: state, reset, switch (off also turns the gyro off) | Yes |
@@ -398,7 +400,7 @@ Change with `set <name> <value>`, keep with `save`. Out-of-range values are reje
 | `vf` | Forward voltage of the UV LED (for the brightness control) | V | 3.00 | 2.50 | 3.60 |
 | `cutoff` | Battery cutoff for the LED, equals 0 % | V | 3.40 | 3.00 | 3.70 |
 | `level_tol` | Cant tolerance | degrees | 1.0 | 0.2 | 10 |
-| `tap_ths` | Shot threshold | × 0.25 g | 20 (5 g) | 1 | 31 |
+| `shot_g` | Shot threshold: strength of the impact, all axes together | g | 5.0 | 1 | 15 |
 | `ths` | Wake-up motion threshold | × 125 mg | 1 | 1 | 63 |
 | `lockout` | After a shot: no counting, cant indicator paused | ms | 1500 | 200 | 5000 |
 | `timeout` | Time without movement until idle | s | 300 | 10 | 3600 |
@@ -409,7 +411,7 @@ Change with `set <name> <value>`, keep with `save`. Out-of-range values are reje
 
 **Calibrating the light thresholds:** at dusk send `live on`, watch the `Light=` value, set `dark_on` where the fibre no longer glows by itself and `dark_off` about 300 higher. Then `live off` and `save`.
 
-**Calibrating the shot threshold:** every detected shot is reported. Shoot a few arrows and carry the bow around. Lower `tap_ths` if shots are missed, raise it if carrying counts as a shot. Then `save`.
+**Calibrating the shot threshold:** the sight does it during a training session, see *Shot threshold calibration* above (`shot cal`). By hand: every detected shot is reported with its strength. Shoot a few arrows and carry the bow around. Lower `shot_g` if shots are missed, raise it if carrying counts as a shot. Then `save`.
 
 ---
 
@@ -482,7 +484,7 @@ The archive is stored in Chrome's site data. Clearing Chrome's site data deletes
 
 ---
 
-## JSON protocol (version 24)
+## JSON protocol (version 25)
 
 After `app on` the device sends **only JSON, one object per line**, until `app off` or disconnect. Commands stay the same text commands. Every object has a type field `t`. Lines that do not start with `{` (for example the greeting before `app on`) can be ignored.
 
@@ -540,8 +542,8 @@ On `app on` the device sends `hello`, the settings (`cfgStart`, `cfgItem` …, `
 | Linker error about `GPIOTE_IRQHandler` | The sketch owns the GPIOTE interrupt for the IMU line. Nothing else in the sketch may call `attachInterrupt`. |
 | LED switches nervously at dusk | Raise `confirm` or widen the gap between `dark_on` and `dark_off`. |
 | Fibre too bright in full darkness | Lower `bright`; in auto mode it applies from `dark_on` down. |
-| Shots are not counted | Check `shots` is on and the housing is screwed rigidly. Lower `tap_ths`. |
-| Carrying the bow counts as a shot | Raise `tap_ths`. Setting the bow down at the end of a session is handled automatically. |
+| Shots are not counted | Check `shots` is on and the housing is screwed rigidly. Run `shot cal start` and shoot a session (after moving the sight on the bow, too), or lower `shot_g`. |
+| Carrying the bow counts as a shot | Run `shot cal start` and shoot a session, or raise `shot_g`. Setting the bow down at the end of a session is handled automatically. |
 | Cant indicator never blinks | Check `level`: mode, calibration, and in auto mode a running session. |
 | Cant blinks although the bubble is centred | Repeat the calibration or raise `level_tol`. |
 | Battery percentage too high while charging | Normal, read it some minutes after unplugging. |

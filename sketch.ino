@@ -885,59 +885,12 @@ float    lastShotG         = -1;      // peak of the last counted shot in g (-1 
 bool     lastShotClip      = false;   // the peak hit the +-16 g limit
 
 // ---- Shot threshold calibration ----
-// >>> shotcal: pure functions, also compiled on the host by tests/shotcal_test.cpp
+// >>> shotcal: constants of the block compiled on the host by tests/shotcal_test.sh (the functions follow in the IMU section)
 #define CAL_BINS        64      // strengths in bins of 0.25 g, 0 .. 16 g
 #define CAL_BIN_G       0.25f
 #define CAL_MIN_ARROWS  3       // ends with fewer arrows say too little
 #define CAL_THR_MIN     1.0f
 #define CAL_THR_MAX     15.0f
-static uint8_t calBin(float g) {
-  if (g < 0) g = 0;
-  const int b = (int)(g / CAL_BIN_G);
-  return (uint8_t)(b >= CAL_BINS ? CAL_BINS - 1 : b);
-}
-// Strength below which the fraction p of the entries lies: the lower edge of that bin, or (upper) its upper edge
-static float calPercentile(const uint16_t* h, uint16_t total, float p, bool upper) {
-  if (!total) return 0;
-  const float want = p * total;
-  float seen = 0;
-  for (uint8_t b = 0; b < CAL_BINS; b++) {
-    seen += h[b];
-    if (h[b] && seen >= want) return (b + (upper ? 1 : 0)) * CAL_BIN_G;
-  }
-  return CAL_BINS * CAL_BIN_G;
-}
-// One scored end: the strongest "arrows" impacts were the shots, the rest was something else.
-// Sorts cand (strongest first). False (nothing added) when the end cannot be used.
-static bool calAddEnd(float* cand, uint8_t n, uint8_t arrows, uint16_t* hShot, uint16_t* hNoise) {
-  if (arrows < CAL_MIN_ARROWS || n < arrows) return false;
-  for (uint8_t i = 1; i < n; i++) {
-    const float v = cand[i];
-    int j = (int)i - 1;
-    while (j >= 0 && cand[j] < v) { cand[j + 1] = cand[j]; j--; }
-    cand[j + 1] = v;
-  }
-  for (uint8_t i = 0; i < n; i++) {
-    uint16_t* h = i < arrows ? hShot : hNoise;
-    const uint8_t b = calBin(cand[i]);
-    if (h[b] < 65535) h[b]++;
-  }
-  return true;
-}
-// The threshold from the collected impacts: well below the weak shots (5th percentile), clearly above the
-// strong other impacts (95th percentile). False: the two groups overlap, no threshold.
-static bool calDecide(const uint16_t* hShot, uint16_t nShot, const uint16_t* hNoise, uint16_t nNoise, float* thr, float* shotLo, float* noiseHi) {
-  *shotLo  = calPercentile(hShot, nShot, 0.05f, false);
-  *noiseHi = nNoise ? calPercentile(hNoise, nNoise, 0.95f, true) : 0;
-  *thr = 0;
-  if (!nShot || *noiseHi > *shotLo) return false;
-  float t = 0.7f * *shotLo;
-  if (t < *noiseHi * 1.25f) t = (*noiseHi + *shotLo) / 2;
-  if (t < CAL_THR_MIN) t = CAL_THR_MIN;
-  if (t > CAL_THR_MAX) t = CAL_THR_MAX;
-  *thr = roundf(t * 10) / 10;
-  return true;
-}
 // <<< shotcal
 #define CAL_CAND_MAX    48      // impacts noted per end
 #define CAL_MIN_ENDS    8       // usable ends before a session's end gives the threshold
@@ -1864,6 +1817,57 @@ bool levelSave() {
 // ============================================================================
 // IMU
 // ============================================================================
+// ---- Shot threshold calibration: the math (the state and its handling follow further down) ----
+// >>> shotcal: second part of the block compiled on the host (tests/shotcal_test.sh joins the parts)
+static uint8_t calBin(float g) {
+  if (g < 0) g = 0;
+  const int b = (int)(g / CAL_BIN_G);
+  return (uint8_t)(b >= CAL_BINS ? CAL_BINS - 1 : b);
+}
+// Strength below which the fraction p of the entries lies: the lower edge of that bin, or (upper) its upper edge
+static float calPercentile(const uint16_t* h, uint16_t total, float p, bool upper) {
+  if (!total) return 0;
+  const float want = p * total;
+  float seen = 0;
+  for (uint8_t b = 0; b < CAL_BINS; b++) {
+    seen += h[b];
+    if (h[b] && seen >= want) return (b + (upper ? 1 : 0)) * CAL_BIN_G;
+  }
+  return CAL_BINS * CAL_BIN_G;
+}
+// One scored end: the strongest "arrows" impacts were the shots, the rest was something else.
+// Sorts cand (strongest first). False (nothing added) when the end cannot be used.
+static bool calAddEnd(float* cand, uint8_t n, uint8_t arrows, uint16_t* hShot, uint16_t* hNoise) {
+  if (arrows < CAL_MIN_ARROWS || n < arrows) return false;
+  for (uint8_t i = 1; i < n; i++) {
+    const float v = cand[i];
+    int j = (int)i - 1;
+    while (j >= 0 && cand[j] < v) { cand[j + 1] = cand[j]; j--; }
+    cand[j + 1] = v;
+  }
+  for (uint8_t i = 0; i < n; i++) {
+    uint16_t* h = i < arrows ? hShot : hNoise;
+    const uint8_t b = calBin(cand[i]);
+    if (h[b] < 65535) h[b]++;
+  }
+  return true;
+}
+// The threshold from the collected impacts: well below the weak shots (5th percentile), clearly above the
+// strong other impacts (95th percentile). False: the two groups overlap, no threshold.
+static bool calDecide(const uint16_t* hShot, uint16_t nShot, const uint16_t* hNoise, uint16_t nNoise, float* thr, float* shotLo, float* noiseHi) {
+  *shotLo  = calPercentile(hShot, nShot, 0.05f, false);
+  *noiseHi = nNoise ? calPercentile(hNoise, nNoise, 0.95f, true) : 0;
+  *thr = 0;
+  if (!nShot || *noiseHi > *shotLo) return false;
+  float t = 0.7f * *shotLo;
+  if (t < *noiseHi * 1.25f) t = (*noiseHi + *shotLo) / 2;
+  if (t < CAL_THR_MIN) t = CAL_THR_MIN;
+  if (t > CAL_THR_MAX) t = CAL_THR_MAX;
+  *thr = roundf(t * 10) / 10;
+  return true;
+}
+// <<< shotcal
+
 // Write the thresholds for the current range. ths stays in its unit of 125 mg; in shot mode
 // (+-16 g) one register step is twice as large, so the value is halved (rounded up).
 // The tap trigger (shot mode only, 1 step = 0.5 g) sits at half the shot threshold on any one axis:

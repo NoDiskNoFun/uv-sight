@@ -22,6 +22,8 @@ static uint32_t seed = 12345;
 static float rnd(float lo, float hi) { seed = seed * 1664525u + 1013904223u; return lo + (hi - lo) * ((seed >> 8) & 0xFFFF) / 65536.0f; }
 
 int main() {
+  // done as soon as 36 shots from at least 6 ends are in, whichever comes last
+  CHECK(!calReady(5, 60) && !calReady(6, 35) && calReady(6, 36) && calReady(12, 36) && calReady(20, 120), "calReady");
   Stats s; float thr, lo, hi;
 
   // bins and percentiles

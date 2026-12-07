@@ -130,6 +130,7 @@
 #include <LSM6DS3.h>
 #include <bluefruit.h>
 #include <nrf_nvic.h>   // sd_nvic_SystemReset
+extern "C" uint32_t readResetReason(void);   // the core keeps RESETREAS of this start (and clears the register)
 #include <nrfx_qspi.h>  // external 2 MB flash for the session log
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
@@ -204,8 +205,8 @@ const uint32_t CAL_COUNTDOWN_MS  = 3000;  // wait time before a calibration meas
 const uint8_t  MAX_SCORES_LINE = 40;
 
 // Firmware / protocol
-const char*    FW_VERSION        = "7.9";
-const uint8_t  PROTO_VERSION     = 26;
+const char*    FW_VERSION        = "7.10";
+const uint8_t  PROTO_VERSION     = 27;
 
 // Bluetooth
 const char*    BLE_NAME          = "Anchored";   // "UV-Sight" before firmware 7.3; the apps find both names
@@ -891,9 +892,10 @@ bool     lastShotClip      = false;   // the peak hit the +-16 g limit
 #define CAL_MIN_ARROWS  3       // ends with fewer arrows say too little
 #define CAL_THR_MIN     1.0f
 #define CAL_THR_MAX     15.0f
+#define CAL_MIN_ENDS    6       // usable ends at least (so that pulling arrows and setting the bow down are seen often enough)
+#define CAL_MIN_SHOTS   36      // shots at least: the threshold is worked out as soon as both are reached
 // <<< shotcal
 #define CAL_CAND_MAX    48      // impacts noted per end
-#define CAL_MIN_ENDS    8       // usable ends before a session's end gives the threshold
 enum : uint8_t { CAL_NONE = 0, CAL_RUNNING = 1, CAL_DONE = 2, CAL_FAILED = 3, CAL_OFF = 4 };
 struct ShotCalFile {
   uint32_t magic;
@@ -907,6 +909,29 @@ struct ShotCalFile {
 const uint32_t SHOTCAL_MAGIC = 0x314C4353;   // "SCL1"
 const char*    SHOTCAL_FILE  = "/shotcal.bin";
 ShotCalFile shotCal;
+
+// ---- Restarts nobody asked for ----
+// A restart the sight did not do on purpose (a fault, a watchdog, a dip in the supply) is recorded in a small file
+// and reported in "hello" until an app confirms it has shown it ("crash ok"). Restarts on purpose (factory reset,
+// update mode) leave a mark in GPREGRET2 first; a new firmware version is an update, not a crash.
+#define CRASH_MARK        0xA5        // GPREGRET2: the next restart is on purpose
+enum : uint8_t { CRASH_FAULT = 1, CRASH_LOCKUP = 2, CRASH_WATCHDOG = 3, CRASH_POWER = 4 };
+struct CrashFile {
+  uint32_t magic;
+  uint16_t count;          // unexpected restarts so far
+  uint8_t  kind;           // CRASH_* of the last one
+  uint8_t  unseen;         // 1: no app has shown it yet
+  uint32_t reason;         // RESETREAS of the last one, as the chip reported it
+  uint16_t mv;             // battery voltage right after that start
+  uint8_t  session;        // 1: a session was running and was closed by the restart
+  uint8_t  pad;
+  char     fw[8];          // firmware that ran at the last start (to tell an update from a crash)
+};
+const uint32_t CRASH_MAGIC = 0x31525243;   // "CRR1"
+const char*    CRASH_FILE  = "/crash.bin";
+CrashFile crash;
+uint32_t  bootReason = 0;                  // RESETREAS of this start
+bool      bootMarked = false;              // this start was on purpose
 float    calCand[CAL_CAND_MAX];       // strengths of the impacts of the open end (while calibrating)
 uint8_t  calCandN    = 0;
 bool     calCandOver = false;         // more impacts than fit: the end is not used
@@ -1679,7 +1704,7 @@ void factoryReset(String args) {
   }
   factoryArmedMs = 0;
   uvOff();
-  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SHOTCAL_FILE, BATLONG_FILE, SETUP_FILE, NAME_FILE };
+  const char* files[] = { CFG_FILE, STATE_FILE, LEGACY_FILE, LEGACY_BACKUP, BH_FILE, LEVEL_FILE, GROUP_FILE, BADGE_FILE, SHOTMODEL_FILE, SHOTCAL_FILE, BATLONG_FILE, CRASH_FILE, SETUP_FILE, NAME_FILE };
   for (const char* f : files) InternalFS.remove(f);
   const bool newId = sightIdRenew();          // a new sight to the app from now on
   say("Erasing everything. The sight restarts as a new sight (id " + deviceIdHex() + "), without name, password and settings.",
@@ -1696,6 +1721,7 @@ void factoryReset(String args) {
       if (!blank) qfEraseSector(addr);
     }
   }
+  crashMarkRestart();
   sd_nvic_SystemReset();
 }
 
@@ -1879,6 +1905,8 @@ static bool calAddEnd(float* cand, uint8_t n, uint8_t arrows, uint16_t* hShot, u
 }
 // The threshold from the collected impacts: well below the weak shots (5th percentile), clearly above the
 // strong other impacts (95th percentile). False: the two groups overlap, no threshold.
+// Enough collected to work out the threshold
+static bool calReady(uint16_t ends, uint16_t shots) { return ends >= CAL_MIN_ENDS && shots >= CAL_MIN_SHOTS; }
 static bool calDecide(const uint16_t* hShot, uint16_t nShot, const uint16_t* hNoise, uint16_t nNoise, float* thr, float* shotLo, float* noiseHi) {
   *shotLo  = calPercentile(hShot, nShot, 0.05f, false);
   *noiseHi = nNoise ? calPercentile(hNoise, nNoise, 0.95f, true) : 0;
@@ -4207,6 +4235,7 @@ void enterDfu() {
   uvOff();
   sd_power_gpregret_clr(0, 0xFF);
   sd_power_gpregret_set(0, 0x57);              // 0x57 = UF2 mode for the bootloader
+  crashMarkRestart();
   sd_nvic_SystemReset();
 }
 
@@ -4512,6 +4541,7 @@ void finishOrphanSession() {
   s.invalidEnds = orInvEnds;  s.invalidArrows = orInvArrows;  s.minutes = 0;
   s.flags = orInvEnds ? SLOT_MISMATCH : 0;                        // ended by the restart, not by hand
   logAppend(s, false);
+  if (crash.unseen && !crash.session) { crash.session = 1; crashSave(); }   // the unexpected restart closed it
 }
 
 // "awake <seconds>": stay reachable (Bluetooth, readings) without movement, e.g.
@@ -4849,7 +4879,7 @@ const char* shotCalStateText() {
 }
 String shotCalJson() {
   const bool res = shotCal.state == CAL_DONE || shotCal.state == CAL_FAILED;
-  return "{\"t\":\"shotcal\",\"state\":\"" + String(shotCalStateText()) + "\",\"ends\":" + String(shotCal.ends) + ",\"need\":" + String(CAL_MIN_ENDS) +
+  return "{\"t\":\"shotcal\",\"state\":\"" + String(shotCalStateText()) + "\",\"ends\":" + String(shotCal.ends) + ",\"need\":" + String(CAL_MIN_ENDS) + ",\"needShots\":" + String(CAL_MIN_SHOTS) +
          ",\"shots\":" + String(shotCal.shots) + ",\"noise\":" + String(shotCal.noise) +
          ",\"thr\":" + (shotCal.state == CAL_DONE ? String(shotCal.thr, 1) : String("null")) +
          ",\"shotLo\":" + (res ? String(shotCal.shotLo, 2) : String("null")) + ",\"noiseHi\":" + (res ? String(shotCal.noiseHi, 2) : String("null")) +
@@ -4858,7 +4888,7 @@ String shotCalJson() {
 String shotCalLine() {
   switch (shotCal.state) {
     case CAL_RUNNING: return "Shot threshold calibration is running: " + String(shotCal.ends) + " usable ends so far (" + String(shotCal.shots) + " shots, " + String(shotCal.noise) +
-                             " other impacts). It is evaluated when the session ends, from " + String(CAL_MIN_ENDS) + " ends on. Counting uses " + String(cfg.shotG, 1) + " g meanwhile.";
+                             " other impacts). The threshold is set as soon as " + String(CAL_MIN_SHOTS) + " shots from at least " + String(CAL_MIN_ENDS) + " ends are in. Counting uses " + String(cfg.shotG, 1) + " g meanwhile.";
     case CAL_DONE:    return "Shot threshold calibrated: " + String(shotCal.thr, 1) + " g (weak shots from " + String(shotCal.shotLo, 2) + " g, other impacts up to " + String(shotCal.noiseHi, 2) + " g).";
     case CAL_FAILED:  return "Shot threshold not calibrated: shots (from " + String(shotCal.shotLo, 2) + " g) and other impacts (up to " + String(shotCal.noiseHi, 2) +
                              " g) overlap. The threshold stays at " + String(cfg.shotG, 1) + " g.";
@@ -4867,6 +4897,76 @@ String shotCalLine() {
   }
 }
 // Start anew: everything collected is dropped. byHand: the archer asked for it (the state is reported).
+// ---- restarts nobody asked for ----
+// Before a restart on purpose (SoftDevice running): the next start reads it and reports nothing.
+void crashMarkRestart() { sd_power_gpregret_set(1, CRASH_MARK); }
+const char* crashKindText(uint8_t k) {
+  switch (k) { case CRASH_LOCKUP: return "lockup"; case CRASH_WATCHDOG: return "watchdog"; case CRASH_POWER: return "power"; case CRASH_FAULT: return "fault"; default: return "none"; }
+}
+bool crashSave() {
+  InternalFS.remove(CRASH_FILE);
+  File f(InternalFS);
+  if (!f.open(CRASH_FILE, FILE_O_WRITE)) return false;
+  f.write((const uint8_t*)&crash, sizeof(crash));
+  f.close();
+  return true;
+}
+// At start, before the SoftDevice: read why the chip restarted and record it when nobody asked for it.
+// RESETREAS bits: 0 reset pin, 1 watchdog, 2 soft reset, 3 CPU lockup, 16.. wake-ups; 0 = power-on or a dip
+// in the supply (brown-out). The reset pin and wake-ups are no crash; a first start (no file yet) is none either.
+void crashCheckBoot() {
+  bootReason = readResetReason();
+  bootMarked = NRF_POWER->GPREGRET2 == CRASH_MARK;
+  NRF_POWER->GPREGRET2 = 0;
+  memset(&crash, 0, sizeof(crash));
+  bool had = false;
+  File f(InternalFS);
+  if (f.open(CRASH_FILE, FILE_O_READ)) {
+    CrashFile tmp;
+    const int n = f.read((uint8_t*)&tmp, sizeof(tmp));
+    f.close();
+    if (n == (int)sizeof(tmp) && tmp.magic == CRASH_MAGIC) { crash = tmp; had = true; }
+  }
+  crash.magic = CRASH_MAGIC;
+  const bool updated = !had || strncmp(crash.fw, FW_VERSION, sizeof(crash.fw)) != 0;
+  uint8_t kind = 0;
+  const uint16_t mv = (uint16_t)(readVbat() * 1000);
+  if (bootReason & (1UL << 1))      kind = CRASH_WATCHDOG;
+  else if (bootReason & (1UL << 3)) kind = CRASH_LOCKUP;
+  else if (bootReason & (1UL << 2)) kind = CRASH_FAULT;      // a soft reset nobody marked: a fault handler restarted it
+  // Power lost with a battery that still holds charge: a loose contact or a dip under load. A start with an
+  // empty battery (on the charger) is just the battery having run flat, which the app already warns about.
+  else if (bootReason == 0 && mv >= 3450) kind = CRASH_POWER;
+  if (bootMarked || updated) kind = 0;
+  if (kind) {
+    if (crash.count < 65535) crash.count++;
+    crash.kind = kind; crash.unseen = 1; crash.reason = bootReason; crash.session = 0; crash.mv = mv;
+  }
+  if (kind || updated) {
+    strncpy(crash.fw, FW_VERSION, sizeof(crash.fw));
+    crashSave();
+  }
+}
+// The part of "hello" about the last unexpected restart (empty when there was none)
+String crashJsonPart() {
+  if (!crash.count) return "";
+  char rr[11]; snprintf(rr, sizeof(rr), "0x%08lX", (unsigned long)crash.reason);
+  return ",\"crash\":{\"n\":" + String(crash.count) + ",\"kind\":\"" + crashKindText(crash.kind) + "\",\"new\":" + jbool(crash.unseen) +
+         ",\"rr\":\"" + rr + "\",\"mv\":" + String(crash.mv) + ",\"session\":" + jbool(crash.session) + "}";
+}
+// "crash": what is known about the last unexpected restart; "crash ok": an app has shown it
+void handleCrash(String a) {
+  a.trim();
+  if (a == "ok") { if (crash.unseen) { crash.unseen = 0; crashSave(); } }
+  else if (a != "") { err("Possible: crash, crash ok"); return; }
+  char rr[11]; snprintf(rr, sizeof(rr), "0x%08lX", (unsigned long)bootReason);
+  String line = "This start: RESETREAS " + String(rr) + (bootMarked ? " (restart on purpose)" : "") + ". ";
+  line += crash.count ? "Unexpected restarts: " + String(crash.count) + ", the last one " + crashKindText(crash.kind) +
+                        " at " + String(crash.mv) + " mV" + (crash.session ? ", it closed a running session" : "") + (crash.unseen ? ", not shown in an app yet." : ".")
+                      : String("No unexpected restart so far.");
+  say(line, "{\"t\":\"crashinfo\",\"boot\":\"" + String(rr) + "\"" + crashJsonPart() + "}");
+}
+
 void shotCalStart(bool byHand) {
   memset(&shotCal, 0, sizeof(shotCal));
   shotCal.magic = SHOTCAL_MAGIC;
@@ -4884,6 +4984,7 @@ void shotCalEnd(uint8_t arrows, bool usable) {
     shotCal.shots += arrows;
     shotCal.noise += calCandN - arrows;
     shotCalSave();
+    if (calReady(shotCal.ends, shotCal.shots)) { calCandN = 0; calCandOver = false; shotCalFinish(); return; }   // done: the new threshold counts from the next end
     emit(shotCalJson());
   }
   calCandN = 0; calCandOver = false;
@@ -4892,7 +4993,7 @@ void shotCalEnd(uint8_t arrows, bool usable) {
 // calibration goes on in the next session.
 void shotCalFinish() {
   calCandN = 0; calCandOver = false;
-  if (shotCal.state != CAL_RUNNING || shotCal.ends < CAL_MIN_ENDS) return;
+  if (shotCal.state != CAL_RUNNING || !calReady(shotCal.ends, shotCal.shots)) return;   // not enough yet: it goes on in the next session
   float thr = 0, lo = 0, hi = 0;
   const bool ok = calDecide(shotCal.hShot, shotCal.shots, shotCal.hNoise, shotCal.noise, &thr, &lo, &hi);
   shotCal.shotLo = lo; shotCal.noiseHi = hi; shotCal.thr = ok ? thr : 0;
@@ -5002,7 +5103,7 @@ void appOn() {
            "\",\"name\":\"" + BLE_NAME + "\",\"imu\":" + jbool(imuOk) + ",\"log\":" + jbool(qfOk) +
            ",\"twim89\":" + jbool(twimWorkaround) + ",\"id\":\"" + deviceIdHex() + "\",\"sname\":" + jstr(String(sightName)) + ",\"led\":" + jbool(ledPresent) +
            ",\"pw\":" + jbool(groupHasPw()) + ",\"role\":\"" + roleText(r) + "\",\"pending\":" + jbool(curLink >= 0 && links[curLink].pending) +
-           ",\"primary\":" + jbool(curLink < 0 || primaryLink() == curLink) + ",\"bow\":" + String(cfg.bowType) + "}");
+           ",\"primary\":" + jbool(curLink < 0 || primaryLink() == curLink) + ",\"bow\":" + String(cfg.bowType) + crashJsonPart() + "}");
   if (r == ROLE_LOCKED) return;        // the rest after "auth"
   sendCfg();
   sendLine(statusJson());
@@ -5444,6 +5545,7 @@ void handleCommand(String line) {
   else if (line.startsWith("log ends "))  printEnds(line.substring(9));
   else if (line == "range")               printRange();
   else if (line.startsWith("shot "))      handleShot(line.substring(5));
+  else if (line == "crash" || line.startsWith("crash ")) handleCrash(line.substring(5));
   else if (line == "name")                handleName("");
   else if (line.startsWith("name "))      handleName(raw.substring(5));
   else if (line == "setup")               handleSetup("", "");
@@ -5718,6 +5820,7 @@ void setup() {
   analogSampleTime(40);
 
   InternalFS.begin();
+  crashCheckBoot();                               // before the SoftDevice: why this start happened
   sightIdLoad();
   cfgLoad();
   // logInit() runs after bleInit(): the random epoch needs the SoftDevice

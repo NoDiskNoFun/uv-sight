@@ -23,6 +23,10 @@ static float rnd(float lo, float hi) { seed = seed * 1664525u + 1013904223u; ret
 
 int main() {
   // done as soon as 36 shots from at least 6 ends are in, whichever comes last
+  // tap_ths from the threshold: nearest 0.5 g step, above the other impacts, within the register
+  CHECK(calTapThs(2.6f, 1.0f) == 10 && calTapThs(2.8f, 1.0f) == 12, "calTapThs rounds to 0.5 g");
+  CHECK(calTapThs(2.1f, 2.0f) == 10, "calTapThs stays above the other impacts");
+  CHECK(calTapThs(0.1f, 0.0f) == 2 && calTapThs(40.0f, 0.0f) == 62, "calTapThs limits");
   CHECK(!calReady(5, 60) && !calReady(6, 35) && calReady(6, 36) && calReady(12, 36) && calReady(20, 120), "calReady");
   Stats s; float thr, lo, hi;
 
